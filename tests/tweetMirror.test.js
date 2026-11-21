@@ -1236,3 +1236,34 @@ describe('complaints clear when the condition does', () => {
         expect(rejections()).toBe(2);
     });
 });
+
+describe('searchTweets retry', () => {
+    it('retries once on a 503 and returns the second answer', async () => {
+        respond({ status: 503, body: 'try again' });
+        respond({ tweets: [] });
+        const r = await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { delayMs: 0 });
+        expect(r.ok).toBe(true);
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('gives up after one retry', async () => {
+        respond({ status: 503, body: 'a' });
+        respond({ status: 503, body: 'b' });
+        const r = await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { delayMs: 0 });
+        expect(r).toMatchObject({ ok: false, status: 503 });
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not retry a rejected key or a timeout', async () => {
+        respond({ status: 401, body: 'no' });
+        await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { delayMs: 0 });
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+
+        global.fetch.mockClear();
+        const abort = Object.assign(new Error('aborted'), { name: 'AbortError' });
+        global.fetch.mockRejectedValueOnce(abort);
+        const r = await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { delayMs: 0 });
+        expect(r.status).toBe(0);
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+});

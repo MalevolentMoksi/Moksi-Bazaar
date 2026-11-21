@@ -39,6 +39,9 @@ const health = require('./health');
 
 const API_URL = 'https://api.twitterapi.io/twitter/tweet/advanced_search';
 const API_TIMEOUT_MS = 20_000;
+/** The vendor's own advice on a 502/503/504: retry in a few seconds. */
+const RETRY_DELAY_MS = 4_000;
+const RETRYABLE_STATUS = new Set([502, 503, 504]);
 
 /** What twitterapi.io charges per billing unit: one request, or one tweet. */
 const COST_PER_UNIT_USD = 0.00015;
@@ -454,7 +457,7 @@ async function accountBalance(apiKey, { now = Date.now(), force = false } = {}) 
 
 // ── The call ────────────────────────────────────────────────────────────────
 
-async function searchTweets({ apiKey, query }) {
+async function searchOnce({ apiKey, query }) {
     const url = `${API_URL}?queryType=Latest&query=${encodeURIComponent(query)}`;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
@@ -507,6 +510,18 @@ async function searchTweets({ apiKey, query }) {
     } finally {
         clearTimeout(timeout);
     }
+}
+
+/**
+ * One retry, only for the vendor's own "try again in a few seconds" statuses.
+ * A failed request is not charged, so the retry is free. A timeout is not
+ * retried: it already spent 20s, and the next poll is ten minutes away anyway.
+ */
+async function searchTweets(args, { delayMs = RETRY_DELAY_MS } = {}) {
+    const first = await searchOnce(args);
+    if (first.ok || !RETRYABLE_STATUS.has(first.status)) return first;
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+    return searchOnce(args);
 }
 
 /** One line per distinct problem, rather than one per poll. */
@@ -893,6 +908,7 @@ module.exports = {
     DEFAULT_ACCOUNTS,
     DEFAULT_BUDGET_USD,
     POLL_INTERVAL_MS,
+    searchTweets,
     MAX_POSTS_PER_TICK,
     SEARCH_PAGE_SIZE,
     MAX_LOOKBACK_MS,
