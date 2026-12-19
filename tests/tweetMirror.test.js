@@ -558,10 +558,11 @@ describe('paging, and what it costs', () => {
 
     test('a failed second page keeps what the first one paid for', async () => {
         respond({ tweets: fullPage('a'), cursor: 'page-2' });
-        // 429 is not retried and not billed.
+        // A 429 is retried once and never billed; both tries fail here.
+        respond({ status: 429, body: '{"error":"rate_limited","message":"slow down"}' });
         respond({ status: 429, body: '{"error":"rate_limited","message":"slow down"}' });
 
-        const result = await runOnce(client);
+        const result = await runOnce(client, { sleep: noWait });
 
         expect(result.posted).toBe(SEARCH_PAGE_SIZE);
         expect((await readSpend()).calls).toBe(1);
@@ -795,8 +796,9 @@ describe('when the API says no', () => {
 
     test('a rate limit is treated as weather: no disable, no post, try again later', async () => {
         respond({ status: 429, body: 'slow down' });
+        respond({ status: 429, body: 'slow down' });
 
-        const result = await runOnce(client);
+        const result = await runOnce(client, { sleep: noWait });
 
         expect(result.skipped).toBe('request failed');
         expect(mockStore.get(ENABLED_KEY)).toBeUndefined();
@@ -1557,6 +1559,94 @@ describe('searchTweets retry', () => {
         const r = await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { delayMs: 0 });
         expect(r).toMatchObject({ ok: false, status: 503 });
         expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    // The first live test, 2026-12-19: "Search capacity is shared fairly while
+    // it is busy, and this key is over its share right now. Retry after the
+    // given delay; this response is not billed."
+    const busy = (seconds, { header = false } = {}) => global.fetch.mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: { get: name => (header && name.toLowerCase() === 'retry-after' ? String(seconds) : null) },
+        text: async () => JSON.stringify({
+            error: 'rate_limited',
+            message: 'Search capacity is shared fairly while it is busy.',
+            ...(header ? {} : { retry_after_seconds: seconds }),
+        }),
+    });
+
+    it('waits out a short 429 for the delay it names, then retries once', async () => {
+        const waits = [];
+        busy(3);
+        respond({ tweets: [apiTweet('1')] });
+
+        const r = await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { sleep: async ms => { waits.push(ms); } });
+
+        expect(r.ok).toBe(true);
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+        expect(waits).toHaveLength(1);
+        expect(waits[0]).toBeGreaterThanOrEqual(3000);
+        expect(waits[0]).toBeLessThan(4000);
+    });
+
+    it('reads the delay from the Retry-After header when the body has none', async () => {
+        const waits = [];
+        busy(2, { header: true });
+        respond({ tweets: [] });
+
+        await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { sleep: async ms => { waits.push(ms); } });
+
+        expect(waits[0]).toBeGreaterThanOrEqual(2000);
+        expect(waits[0]).toBeLessThan(3000);
+    });
+
+    it('does not sit out a long 429: the next poll is the retry', async () => {
+        const waits = [];
+        busy(60);
+
+        const r = await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { sleep: async ms => { waits.push(ms); } });
+
+        expect(r).toMatchObject({ ok: false, status: 429 });
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+        expect(waits).toHaveLength(0);
+    });
+
+    // The second live test, same evening: "Read capacity is temporarily
+    // unavailable. Retry after the given delay." A fixed 4s retry had already
+    // failed against it.
+    it('a 503 that names a delay is retried after that delay, not a fixed one', async () => {
+        const waits = [];
+        global.fetch.mockResolvedValueOnce({
+            ok: false,
+            status: 503,
+            headers: { get: () => null },
+            text: async () => JSON.stringify({
+                error: 'no_capacity', message: 'Read capacity is temporarily unavailable.', retry_after_seconds: 12,
+            }),
+        });
+        respond({ tweets: [] });
+
+        const r = await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { sleep: async ms => { waits.push(ms); } });
+
+        expect(r.ok).toBe(true);
+        expect(waits[0]).toBeGreaterThanOrEqual(12_000);
+    });
+
+    it('says how long they asked for, so a failed test is not a bare no', async () => {
+        busy(45);
+        const r = await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { sleep: async () => {} });
+        expect(r.error).toContain('they asked for 45s');
+    });
+
+    it('a 429 that names no delay waits the usual few seconds', async () => {
+        const waits = [];
+        respond({ status: 429, body: 'slow down' });
+        respond({ tweets: [] });
+
+        const r = await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { delayMs: 4000, sleep: async ms => { waits.push(ms); } });
+
+        expect(r.ok).toBe(true);
+        expect(waits[0]).toBeGreaterThanOrEqual(4000);
     });
 
     it('does not retry a rejected key or a timeout', async () => {

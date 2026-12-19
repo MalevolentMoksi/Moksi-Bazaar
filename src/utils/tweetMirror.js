@@ -55,6 +55,14 @@ const API_TIMEOUT_MS = 20_000;
  */
 const RETRY_DELAY_MS = 4_000;
 const RETRYABLE_STATUS = new Set([502, 503, 504]);
+/**
+ * A 429 is retried too, and both it and a 5xx wait for the delay they name,
+ * because their capacity is shared and a busy moment says "retry after the
+ * given delay; this response is not billed". Both seen on the first live day.
+ * A delay longer than this is not waited out: the next scheduled poll is the
+ * retry.
+ */
+const MAX_RATE_LIMIT_WAIT_MS = 20_000;
 
 /**
  * What one search call costs, found or not. Their FAQ: "Empty calls are
@@ -522,6 +530,17 @@ function errorText(body) {
     return String(body).slice(0, 300);
 }
 
+/**
+ * How long a 429 asks to be left alone, from the body's retry_after_seconds
+ * or the Retry-After header, whichever is there. Null when neither is.
+ */
+function retryAfterMs(res, body) {
+    let seconds = null;
+    try { seconds = Number(JSON.parse(body)?.retry_after_seconds); } catch { /* not JSON */ }
+    if (!Number.isFinite(seconds)) seconds = Number(res.headers?.get?.('retry-after'));
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : null;
+}
+
 async function searchOnce({ apiKey, query, cursor = null }) {
     const params = new URLSearchParams({ query, product: 'Latest' });
     if (cursor) params.set('cursor', cursor);
@@ -536,7 +555,18 @@ async function searchOnce({ apiKey, query, cursor = null }) {
         });
         const body = await res.text();
 
-        if (!res.ok) return { ok: false, status: res.status, error: errorText(body) };
+        if (!res.ok) {
+            // Both their "busy" (429) and their "no capacity" (503) name a
+            // delay. Shown in the error too, so a failed test says how long
+            // they asked for rather than just that they said no.
+            const after = res.status === 429 || res.status >= 500 ? retryAfterMs(res, body) : null;
+            return {
+                ok: false,
+                status: res.status,
+                error: errorText(body) + (after !== null ? ` (they asked for ${Math.ceil(after / 1000)}s)` : ''),
+                retryAfterMs: after,
+            };
+        }
 
         let data;
         try {
@@ -581,15 +611,27 @@ async function searchOnce({ apiKey, query, cursor = null }) {
 }
 
 /**
- * One retry, only for the vendor's own "try again in a few seconds" statuses.
- * A failed request is not charged, so the retry is free. A timeout is not
- * retried: it already spent 20s, and the next poll is coming anyway.
+ * One retry, only for the vendor's own "try again shortly" answers: a 5xx
+ * after a few seconds, or a 429 after the delay it names (when that delay is
+ * short). Neither is billed, so the retry is free. A timeout is not retried:
+ * it already spent 20s, and the next poll is coming anyway.
  */
-async function searchTweets(args, { delayMs = RETRY_DELAY_MS } = {}) {
+async function searchTweets(args, { delayMs = RETRY_DELAY_MS, sleep } = {}) {
+    const wait = sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
     const first = await searchOnce(args);
-    if (first.ok || !RETRYABLE_STATUS.has(first.status)) return first;
-    await new Promise(resolve => setTimeout(resolve, delayMs));
-    return searchOnce(args);
+    if (first.ok) return first;
+
+    if (RETRYABLE_STATUS.has(first.status) || first.status === 429) {
+        // The named delay, or the usual few seconds when none is named. A
+        // fixed 4s was not enough for their 503 on the first live day, which
+        // named a delay of its own.
+        const named = first.retryAfterMs ?? delayMs;
+        if (named > MAX_RATE_LIMIT_WAIT_MS) return first;
+        // A beat past what was asked, so the retry does not land on the edge.
+        await wait(named + 250);
+        return searchOnce(args);
+    }
+    return first;
 }
 
 /** One line per distinct problem, rather than one per poll. */
@@ -646,7 +688,7 @@ async function readIntervalMin() {
  * @returns {{ok: boolean, tweets?: object[], calls: number, more?: boolean,
  *   status?: number, error?: string}} `calls` counts only billed (2xx) calls
  */
-async function searchAll({ apiKey: key, query, maxPages = MAX_PAGES, budgetLeftUsd = Infinity }) {
+async function searchAll({ apiKey: key, query, maxPages = MAX_PAGES, budgetLeftUsd = Infinity, sleep }) {
     const seen = new Map();
     let cursor = null;
     let calls = 0;
@@ -655,7 +697,7 @@ async function searchAll({ apiKey: key, query, maxPages = MAX_PAGES, budgetLeftU
         if (page > 0 && (calls + 1) * COST_PER_CALL_USD > budgetLeftUsd) {
             return { ok: true, tweets: [...seen.values()], calls, more: true };
         }
-        const result = await searchTweets({ apiKey: key, query, cursor });
+        const result = await searchTweets({ apiKey: key, query, cursor }, { sleep });
         if (!result.ok) {
             // A failure after page one keeps what page one found: it was paid
             // for, and the cursor logic below still holds for it.
@@ -720,6 +762,7 @@ async function runOnce(client, { now = Date.now(), sleep } = {}) {
         // Enough pages to fill this poll's post cap, and never more.
         maxPages: Math.min(MAX_PAGES, Math.ceil(postCap / SEARCH_PAGE_SIZE)),
         budgetLeftUsd: budget - spend.usd,
+        sleep,
     });
 
     if (!result.ok) {
