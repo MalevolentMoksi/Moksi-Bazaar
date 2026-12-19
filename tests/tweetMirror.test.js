@@ -28,9 +28,9 @@ jest.mock('../src/utils/logger', () => ({
 
 const mirror = require('../src/utils/tweetMirror');
 const {
-    buildQuery, normalizeTweet, renderEmbed, runOnce, readSpend, recordSpend, monthKey,
-    CHANNEL_KEY, ENABLED_KEY, ACCOUNTS_KEY, SINCE_KEY, SPEND_KEY, BUDGET_KEY, STYLE_KEY,
-    MAX_POSTS_PER_TICK, MAX_LOOKBACK_MS, COST_PER_UNIT_USD, SEARCH_PAGE_SIZE,
+    buildQuery, normalizeTweet, renderEmbed, runOnce, pollIfDue, readSpend, recordSpend, monthKey, postCapFor,
+    CHANNEL_KEY, ENABLED_KEY, ACCOUNTS_KEY, SINCE_KEY, SPEND_KEY, BUDGET_KEY, STYLE_KEY, INTERVAL_KEY, LAST_POLL_KEY,
+    MAX_LOOKBACK_MS, COST_PER_CALL_USD, SEARCH_PAGE_SIZE, DEFAULT_INTERVAL_MIN, KEY_ENV,
 } = mirror;
 
 let sent;
@@ -41,7 +41,7 @@ beforeEach(() => {
     mockStore.clear();
     mockClaimed.clear();
     sent = [];
-    process.env.TWITTERAPI_KEY = 'test-key';
+    process.env.TWITTERAPIS_KEY = 'test-key';
     mockStore.set(CHANNEL_KEY, 'chan-1');
     client = {
         channels: {
@@ -61,32 +61,37 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    delete process.env.TWITTERAPIS_KEY;
     delete process.env.TWITTERAPI_KEY;
     delete global.fetch;
 });
 
-/** One tweet in the shape twitterapi.io returns. */
+/** One tweet in the shape TwitterAPIs documents: snake_case throughout. */
 function apiTweet(id, { at = '2026-08-07T12:00:00.000Z', handle = 'HYPEX', text = 'leak', media = null } = {}) {
     return {
         id: String(id),
         text,
-        createdAt: at,
-        author: { userName: handle, name: handle, profilePicture: 'https://x/a.jpg' },
-        likeCount: 5,
-        retweetCount: 2,
-        ...(media ? { extendedEntities: { media } } : {}),
+        created_at: at,
+        author: { id: '1', username: handle, name: handle, profile_image_url: 'https://x/a.jpg' },
+        favorite_count: 5,
+        retweet_count: 2,
+        ...(media ? { extended_entities: { media } } : {}),
     };
 }
 
-function respond({ tweets = [], hasNext = false, status = 200, body = null } = {}) {
+/** `cursor` is what next_cursor carries; null is "no more pages". */
+function respond({ tweets = [], cursor = null, status = 200, body = null } = {}) {
     global.fetch.mockResolvedValueOnce({
         ok: status >= 200 && status < 300,
         status,
-        text: async () => body ?? JSON.stringify({ tweets, has_next_page: hasNext, next_cursor: '' }),
+        text: async () => body ?? JSON.stringify({ query: 'q', product: 'Latest', tweets, next_cursor: cursor }),
     });
 }
 
 const lastQuery = () => decodeURIComponent(new URL(global.fetch.mock.calls[0][0]).searchParams.get('query'));
+/** A full page, oldest first by minute, with ids that do not collide across pages. */
+const fullPage = (prefix, n = SEARCH_PAGE_SIZE) => Array.from({ length: n }, (_, i) =>
+    apiTweet(`${prefix}${i}`, { at: new Date(Date.UTC(2026, 7, 7, 10, i)).toISOString() }));
 
 // ── The query ───────────────────────────────────────────────────────────────
 
@@ -133,13 +138,37 @@ describe('reading a tweet off a scraped API', () => {
         expect(Number.isFinite(t.atMs)).toBe(true);
     });
 
-    test('tolerates the snake_case shape as well as the camelCase one', () => {
-        const t = normalizeTweet({
+    test('tolerates the legacy and camelCase shapes as well as the documented one', () => {
+        // Vendors here die; the next one will not use this one's field names.
+        const legacy = normalizeTweet({
             id_str: '9', text: 'x', created_at: '2026-01-01T00:00:00Z',
             user: { screen_name: 'HYPEX' },
         });
-        expect(t.id).toBe('9');
-        expect(t.handle).toBe('HYPEX');
+        expect(legacy.id).toBe('9');
+        expect(legacy.handle).toBe('HYPEX');
+
+        const camel = normalizeTweet({
+            id: '8', text: 'x', createdAt: '2026-01-01T00:00:00Z',
+            author: { userName: 'ShiinaBR', profilePicture: 'https://x/p.jpg' },
+            likeCount: 3, extendedEntities: { media: [{ type: 'photo', media_url_https: 'https://x/c.jpg' }] },
+        });
+        expect(camel.handle).toBe('ShiinaBR');
+        expect(camel.avatar).toBe('https://x/p.jpg');
+        expect(camel.likes).toBe(3);
+        expect(camel.photo).toBe('https://x/c.jpg');
+    });
+
+    test('reads the documented fields: username, profile_image_url, favorite_count', () => {
+        const t = normalizeTweet(apiTweet('5', { handle: 'FNFestival' }));
+        expect(t.handle).toBe('FNFestival');
+        expect(t.avatar).toBe('https://x/a.jpg');
+        expect(t.likes).toBe(5);
+        expect(t.retweets).toBe(2);
+    });
+
+    test('finds media under the top-level media alias too', () => {
+        const t = normalizeTweet({ ...apiTweet('6'), media: [{ type: 'photo', media_url_https: 'https://x/m.jpg' }] });
+        expect(t.photo).toBe('https://x/m.jpg');
     });
 
     test('drops anything with no id or no author, rather than posting a broken link', () => {
@@ -172,15 +201,22 @@ describe('reading a tweet off a scraped API', () => {
 // ── Spending ────────────────────────────────────────────────────────────────
 
 describe('spend accounting', () => {
-    test('an empty response still bills one unit, because the floor is per request', async () => {
+    test('an empty response bills a whole call, because every call is billed', async () => {
         const spend = await recordSpend(0);
-        expect(spend.usd).toBeCloseTo(COST_PER_UNIT_USD, 8);
+        expect(spend.usd).toBeCloseTo(COST_PER_CALL_USD, 8);
         expect(spend.calls).toBe(1);
     });
 
-    test('a response with tweets bills per tweet, not per tweet plus a floor', async () => {
-        const spend = await recordSpend(4);
-        expect(spend.usd).toBeCloseTo(4 * COST_PER_UNIT_USD, 8);
+    test('tweets are counted and never priced: twenty cost what none do', async () => {
+        const spend = await recordSpend(20);
+        expect(spend.usd).toBeCloseTo(COST_PER_CALL_USD, 8);
+        expect(spend.tweets).toBe(20);
+    });
+
+    test('a two-page poll books two calls', async () => {
+        const spend = await recordSpend(25, { calls: 2 });
+        expect(spend.usd).toBeCloseTo(2 * COST_PER_CALL_USD, 8);
+        expect(spend.calls).toBe(2);
     });
 
     test('a new month starts from zero without anyone resetting it', async () => {
@@ -211,21 +247,34 @@ describe('spend accounting', () => {
     // The only way to know this panel's arithmetic still matches that balance
     // a year from now is to keep a counter that outlives the month.
     describe('the meter that outlives the month', () => {
-        test('credits accumulate at fifteen to the billing unit', async () => {
+        test('dollars accumulate one call at a time', async () => {
             await recordSpend(0);
             await recordSpend(4);
             const spend = await readSpend();
-            expect(spend.lifetime.credits).toBe(15 + 4 * 15);
+            expect(spend.lifetime.usd).toBeCloseTo(2 * COST_PER_CALL_USD, 8);
         });
 
         test('a new month zeroes the month and not the meter', async () => {
             mockStore.set(SPEND_KEY, {
                 month: '2001-01', usd: 19.99, calls: 500, tweets: 40,
-                lifetime: { credits: 123_456, sinceMs: 1 },
+                lifetime: { usd: 1.2345, sinceMs: 1 },
             });
             const spend = await readSpend();
             expect(spend.usd).toBe(0);
-            expect(spend.lifetime.credits).toBe(123_456);
+            expect(spend.lifetime.usd).toBe(1.2345);
+        });
+
+        test("the dead vendor's credit meter is never read as dollars", async () => {
+            // 278,445 twitterapi.io credits is $2.78. Read as dollars it would
+            // put this panel $278,445 ahead of the new vendor's ledger.
+            mockStore.set(SPEND_KEY, {
+                month: monthKey(), usd: 0.5395, calls: 2566, tweets: 2640, posted: 1064,
+                lifetime: { credits: 278_445, sinceMs: 1 },
+            });
+            const spend = await readSpend();
+            expect(spend.lifetime.usd).toBe(0);
+            // This month's spend is real money and still counts against the cap.
+            expect(spend.usd).toBe(0.5395);
         });
 
         test('what was paid for and what was used are counted separately', async () => {
@@ -239,47 +288,82 @@ describe('spend accounting', () => {
 });
 
 describe('reconciling against the vendor ledger', () => {
-    const balance = credits => global.fetch.mockResolvedValueOnce({
-        ok: true, status: 200, json: async () => ({ recharge_credits: credits }),
+    /** GET /account/me: dollars, despite the field names. */
+    const account = (remaining, used) => global.fetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+            email: 'someone@example.com', name: 'Someone',
+            credits_remaining: remaining,
+            ...(used === undefined ? {} : { credits_used: used }),
+            total_requests: 1, created_at: '2026-12-19T00:00:00Z',
+        }),
+    });
+
+    test('asks with a bearer key, and keeps none of the personal fields', async () => {
+        account(10.8, 0);
+        const out = await mirror.accountBalance('k', { now: 1000 });
+        expect(global.fetch.mock.calls[0][0]).toBe('https://api.twitterapis.com/account/me');
+        expect(global.fetch.mock.calls[0][1].headers).toEqual({ Authorization: 'Bearer k' });
+        expect(JSON.stringify(out)).not.toMatch(/someone|example\.com/);
+        expect(JSON.stringify(mockStore.get(mirror.BALANCE_KEY))).not.toMatch(/someone|example\.com/);
     });
 
     test('the first read only sets the reference point', async () => {
-        balance(1_000_000);
+        account(10.8, 0);
         const out = await mirror.accountBalance('k', { now: 1000 });
-        expect(out.credits).toBe(1_000_000);
+        expect(out.usd).toBe(10.8);
         expect(out.billed).toBe(0);
         expect(out.counted).toBe(0);
     });
 
-    test('afterwards it compares their subtraction with ours', async () => {
-        balance(1_000_000);
-        await mirror.accountBalance('k', { now: 1000 });
-        await recordSpend(0); // 15 credits by our count
-        balance(999_985);
-        const out = await mirror.accountBalance('k', { now: 10 * 60_000, force: true });
-
-        expect(out.billed).toBe(15);
-        expect(out.counted).toBe(15);
-    });
-
-    test('a top-up moves the reference rather than reading as a refund', async () => {
-        balance(9_000);
+    test('afterwards it compares what they billed with what was counted', async () => {
+        account(10.8, 0);
         await mirror.accountBalance('k', { now: 1000 });
         await recordSpend(0);
-        balance(1_009_000);
+        await recordSpend(3);
+        account(10.7984, 0.0016);
+        const out = await mirror.accountBalance('k', { now: 10 * 60_000, force: true });
+
+        expect(out.billed).toBeCloseTo(0.0016, 8);
+        expect(out.counted).toBeCloseTo(0.0016, 8);
+    });
+
+    test('a top-up changes the balance but not the audit', async () => {
+        // credits_used only rises, so money going IN cannot read as a refund.
+        account(0.5, 0);
+        await mirror.accountBalance('k', { now: 1000 });
+        await recordSpend(0);
+        account(10.4992, 0.0008);
         const out = await mirror.accountBalance('k', { now: 2000, force: true });
 
-        expect(out.credits).toBe(1_009_000);
+        expect(out.usd).toBe(10.4992);
+        expect(out.billed).toBeCloseTo(0.0008, 8);
+        expect(out.counted).toBeCloseTo(0.0008, 8);
+    });
+
+    test('without credits_used it falls back to the balance, and a top-up moves the reference', async () => {
+        account(0.5);
+        await mirror.accountBalance('k', { now: 1000 });
+        await recordSpend(0);
+        account(10.4992);
+        const out = await mirror.accountBalance('k', { now: 2000, force: true });
+
         expect(out.billed).toBe(0);
         expect(out.counted).toBe(0);
+    });
+
+    test('a balance it cannot read is no balance, not a zero', async () => {
+        global.fetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ something: 'else' }) });
+        expect(await mirror.accountBalance('k', { now: 1000 })).toBeNull();
     });
 
     test('an unreachable vendor keeps the last known number, not a blank', async () => {
-        balance(500_000);
+        account(5, 1);
         await mirror.accountBalance('k', { now: 1000 });
         global.fetch.mockRejectedValueOnce(new Error('down'));
         const out = await mirror.accountBalance('k', { now: 60 * 60_000, force: true });
-        expect(out.credits).toBe(500_000);
+        expect(out.usd).toBe(5);
     });
 
     test('no key means no request', async () => {
@@ -288,7 +372,7 @@ describe('reconciling against the vendor ledger', () => {
     });
 
     test('a cached reading costs nothing', async () => {
-        balance(1_000);
+        account(1, 0);
         await mirror.accountBalance('k', { now: 1000 });
         await mirror.accountBalance('k', { now: 2000 });
         expect(global.fetch).toHaveBeenCalledTimes(1);
@@ -299,7 +383,13 @@ describe('reconciling against the vendor ledger', () => {
 
 describe('conditions that must never fire a request', () => {
     test.each([
-        ['no API key', () => { delete process.env.TWITTERAPI_KEY; }, 'no TWITTERAPI_KEY set'],
+        ['no API key', () => { delete process.env.TWITTERAPIS_KEY; }, 'no TWITTERAPIS_KEY set'],
+        // The dead vendor's key is not a key for this one. Sent here it would
+        // earn a 401, and a 401 switches the mirror off.
+        ['only the old vendor key', () => {
+            delete process.env.TWITTERAPIS_KEY;
+            process.env.TWITTERAPI_KEY = 'dead';
+        }, 'no TWITTERAPIS_KEY set'],
         ['no channel', () => mockStore.delete(CHANNEL_KEY), 'no channel set'],
         ['switched off', () => mockStore.set(ENABLED_KEY, false), 'disabled'],
         ['no accounts', () => mockStore.set(ACCOUNTS_KEY, []), 'no accounts set'],
@@ -315,10 +405,9 @@ describe('conditions that must never fire a request', () => {
 
 describe('what reaches the channel', () => {
     test('finds the tweets whether or not they arrive wrapped in an envelope', async () => {
-        // Advanced Search returns them at the root; /twitter/user/info on the
-        // same host wraps its payload in {status, data, msg}. Both are real
-        // shapes observed from this vendor, so both are read.
-        respond({ body: JSON.stringify({ tweets: [apiTweet('root')], has_next_page: false }) });
+        // Documented at the root. The last vendor wrapped some endpoints in
+        // {status, data, msg}, so that shape is read too.
+        respond({ body: JSON.stringify({ tweets: [apiTweet('root')], next_cursor: null }) });
         await runOnce(client);
         expect(sent.map(s => s.content)).toEqual(['https://fxtwitter.com/HYPEX/status/root']);
 
@@ -326,6 +415,18 @@ describe('what reaches the channel', () => {
         respond({ body: JSON.stringify({ status: 'success', data: { tweets: [apiTweet('wrapped')] }, msg: 'success' }) });
         await runOnce(client);
         expect(sent.map(s => s.content)).toEqual(['https://fxtwitter.com/HYPEX/status/wrapped']);
+    });
+
+    test('asks the documented way: bearer key, product=Latest, one combined query', async () => {
+        respond({ tweets: [] });
+        await runOnce(client);
+
+        const [url, init] = global.fetch.mock.calls[0];
+        const parsed = new URL(url);
+        expect(parsed.origin + parsed.pathname).toBe('https://api.twitterapis.com/twitter/tweet/advanced_search');
+        expect(parsed.searchParams.get('product')).toBe('Latest');
+        expect(parsed.searchParams.has('cursor')).toBe(false);
+        expect(init.headers).toEqual({ Authorization: 'Bearer test-key' });
     });
 
     test('posts the fxtwitter link by default, so video plays', async () => {
@@ -362,70 +463,113 @@ describe('what reaches the channel', () => {
     });
 
     test('a burst is capped, and what was dropped is reported rather than swallowed', async () => {
-        const many = Array.from({ length: 15 }, (_, i) =>
-            apiTweet(`t${i}`, { at: new Date(Date.UTC(2026, 7, 7, 10, i)).toISOString() }));
-        respond({ tweets: many });
+        const cap = postCapFor(DEFAULT_INTERVAL_MIN);
+        respond({ tweets: fullPage('t', cap + 5) });
 
         const result = await runOnce(client);
 
-        expect(result.posted).toBe(MAX_POSTS_PER_TICK);
+        expect(result.posted).toBe(cap);
         expect(result.dropped).toBe(5);
         // The newest survive the cull, and the oldest five are the ones lost.
-        expect(sent[0].content).toContain('t5');
-        expect(sent[sent.length - 1].content).toContain('t14');
+        expect(sent[0].content).toContain('/t5');
+        expect(sent[sent.length - 1].content).toContain(`/t${cap + 4}`);
         expect(require('../src/utils/logger').warn).toHaveBeenCalled();
+    });
+
+    test('the cap grows with the interval, so rarer checks do not lose more', () => {
+        // Ten per ten minutes was the old ceiling; it holds per minute now.
+        expect(postCapFor(20)).toBe(20);
+        expect(postCapFor(30)).toBe(30);
+        expect(postCapFor(60)).toBe(60);
+        expect(postCapFor(undefined)).toBe(DEFAULT_INTERVAL_MIN);
     });
 });
 
 // ── Telling "nothing was missed" from "something was" ───────────────────────
 //
-// This vendor sets has_next_page on nearly every response, including ones
-// carrying a single tweet. Believing it produced a warning on the first real
-// leak the mirror ever mirrored: "More posts than one poll delivers; older
-// ones skipped", with dropped: 0 in the very same line. A warning that fires
-// when nothing is wrong is worse than no warning, because it trains you to
-// scroll past the one that matters.
+// A cursor alone means nothing: the last vendor flagged "more" on nearly every
+// response, including ones carrying a single tweet, and believing it produced
+// a warning on the first real leak the mirror ever mirrored. A warning that
+// fires when nothing is wrong is worse than no warning, because it trains you
+// to scroll past the one that matters. Here a cursor also costs money, since
+// following one is another billed call.
 
-describe('the pagination warning', () => {
+describe('paging, and what it costs', () => {
     const warn = () => require('../src/utils/logger').warn.mock.calls
         .filter(c => /will not be delivered/.test(c[0]));
 
-    test('stays quiet when a short page claims there is more', async () => {
-        // Exactly the production case: one tweet, has_next_page true.
-        respond({ tweets: [apiTweet('only')], hasNext: true });
+    test('a short page with a cursor is the end: one call, no warning', async () => {
+        respond({ tweets: [apiTweet('only')], cursor: 'next' });
 
         const result = await runOnce(client);
 
         expect(result.posted).toBe(1);
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+        expect((await readSpend()).calls).toBe(1);
         expect(warn()).toHaveLength(0);
     });
 
-    test('stays quiet on a comfortable page that claims there is more', async () => {
-        const some = Array.from({ length: 7 }, (_, i) => apiTweet(`t${i}`));
-        respond({ tweets: some, hasNext: true });
+    test('a full page with a cursor is followed, and both calls are booked', async () => {
+        respond({ tweets: fullPage('a'), cursor: 'page-2' });
+        respond({ tweets: [apiTweet('b0', { at: '2026-08-07T09:00:00Z' })], cursor: null });
 
-        await runOnce(client);
+        const result = await runOnce(client);
 
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+        expect(new URL(global.fetch.mock.calls[1][0]).searchParams.get('cursor')).toBe('page-2');
+        expect(result.found).toBe(SEARCH_PAGE_SIZE + 1);
+        const spend = await readSpend();
+        expect(spend.calls).toBe(2);
+        expect(spend.usd).toBeCloseTo(2 * COST_PER_CALL_USD, 8);
         expect(warn()).toHaveLength(0);
     });
 
-    test('speaks up when a FULL page claims there is more', async () => {
-        // A full page really can have older posts behind it, and the cursor
-        // is about to move past them.
-        const full = Array.from({ length: SEARCH_PAGE_SIZE }, (_, i) =>
-            apiTweet(`t${i}`, { at: new Date(Date.UTC(2026, 7, 7, 10, i)).toISOString() }));
-        respond({ tweets: full, hasNext: true });
+    test('pages that overlap at the seam are not posted twice', async () => {
+        const page = fullPage('s');
+        respond({ tweets: page, cursor: 'page-2' });
+        respond({ tweets: [page[0]], cursor: null });
+
+        const result = await runOnce(client);
+
+        expect(result.found).toBe(SEARCH_PAGE_SIZE);
+    });
+
+    test('at the shortest interval it reads one page and says so when there was more', async () => {
+        // Twenty minutes caps posts at twenty: one page is all it may buy.
+        mockStore.set(INTERVAL_KEY, 20);
+        respond({ tweets: fullPage('t'), cursor: 'page-2' });
 
         await runOnce(client);
 
+        expect(global.fetch).toHaveBeenCalledTimes(1);
         expect(warn()).toHaveLength(1);
         expect(warn()[0][1]).toMatchObject({ morePages: true, returned: SEARCH_PAGE_SIZE });
     });
 
+    test('the cap on money stops the second page, not just the first', async () => {
+        mockStore.set(BUDGET_KEY, 1.0);
+        mockStore.set(SPEND_KEY, { month: monthKey(), usd: 1.0 - COST_PER_CALL_USD * 1.5, calls: 1, tweets: 0 });
+        respond({ tweets: fullPage('t'), cursor: 'page-2' });
+
+        await runOnce(client);
+
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    test('a failed second page keeps what the first one paid for', async () => {
+        respond({ tweets: fullPage('a'), cursor: 'page-2' });
+        // 429 is not retried and not billed.
+        respond({ status: 429, body: '{"error":"rate_limited","message":"slow down"}' });
+
+        const result = await runOnce(client);
+
+        expect(result.posted).toBe(SEARCH_PAGE_SIZE);
+        expect((await readSpend()).calls).toBe(1);
+    });
+
     test('speaks up when posts were dropped, page size regardless', async () => {
-        const many = Array.from({ length: 12 }, (_, i) =>
-            apiTweet(`t${i}`, { at: new Date(Date.UTC(2026, 7, 7, 10, i)).toISOString() }));
-        respond({ tweets: many, hasNext: false });
+        const cap = postCapFor(DEFAULT_INTERVAL_MIN);
+        respond({ tweets: fullPage('t', cap + 2), cursor: null });
 
         await runOnce(client);
 
@@ -436,11 +580,77 @@ describe('the pagination warning', () => {
     test('the test panel stops putting a "+" on every check it runs', async () => {
         // The same lie in the place the owner actually reads: "found 7+" when
         // seven was the whole truth.
-        respond({ tweets: Array.from({ length: 7 }, (_, i) => apiTweet(`t${i}`)), hasNext: true });
+        respond({ tweets: Array.from({ length: 7 }, (_, i) => apiTweet(`t${i}`)), cursor: 'next' });
         expect((await mirror.testFetch()).more).toBe(false);
 
-        respond({ tweets: Array.from({ length: SEARCH_PAGE_SIZE }, (_, i) => apiTweet(`f${i}`)), hasNext: true });
+        respond({ tweets: fullPage('f'), cursor: 'next' });
         expect((await mirror.testFetch()).more).toBe(true);
+        // And it never follows the cursor: a test is one page.
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+});
+
+// ── The schedule ────────────────────────────────────────────────────────────
+
+describe('when a poll is due', () => {
+    test('not before the chosen interval has passed', async () => {
+        const now = Date.UTC(2026, 11, 19, 12, 0);
+        mockStore.set(LAST_POLL_KEY, now - 10 * 60_000);
+
+        const r = await pollIfDue(client, { now });
+
+        expect(r.skipped).toBe('not due');
+        expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    test('once it has, and the poll stamps the time it ran', async () => {
+        const now = Date.UTC(2026, 11, 19, 12, 0);
+        mockStore.set(LAST_POLL_KEY, now - DEFAULT_INTERVAL_MIN * 60_000);
+        respond({ tweets: [] });
+
+        await pollIfDue(client, { now });
+
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+        expect(mockStore.get(LAST_POLL_KEY)).toBe(now);
+    });
+
+    test('a minute-boundary tick a few seconds early still counts', async () => {
+        // Without slack, a 30-minute interval drifts to 31 one tick at a time.
+        const now = Date.UTC(2026, 11, 19, 12, 0);
+        mockStore.set(LAST_POLL_KEY, now - DEFAULT_INTERVAL_MIN * 60_000 + 5_000);
+        respond({ tweets: [] });
+
+        await pollIfDue(client, { now });
+
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    test('a changed interval applies without a restart', async () => {
+        const now = Date.UTC(2026, 11, 19, 12, 0);
+        mockStore.set(LAST_POLL_KEY, now - 25 * 60_000);
+        mockStore.set(INTERVAL_KEY, 20);
+        respond({ tweets: [] });
+
+        await pollIfDue(client, { now });
+
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    test('an interval nobody offered falls back to the default', async () => {
+        // A hand-edited row of 1 would be a check a minute: $34 a month.
+        const now = Date.UTC(2026, 11, 19, 12, 0);
+        mockStore.set(LAST_POLL_KEY, now - 5 * 60_000);
+        mockStore.set(INTERVAL_KEY, 1);
+
+        const r = await pollIfDue(client, { now });
+
+        expect(r.skipped).toBe('not due');
+    });
+
+    test('a fresh boot with no record polls at the first tick', async () => {
+        respond({ tweets: [] });
+        await pollIfDue(client, { now: Date.now() });
+        expect(global.fetch).toHaveBeenCalledTimes(1);
     });
 });
 
@@ -553,13 +763,34 @@ describe('the cursor', () => {
 // ── Failure ─────────────────────────────────────────────────────────────────
 
 describe('when the API says no', () => {
-    test('a rejected key switches the mirror off instead of retrying every ten minutes', async () => {
-        respond({ status: 401, body: '{"error":"Unauthorized"}' });
+    test('a rejected key switches the mirror off instead of retrying every half hour', async () => {
+        respond({ status: 401, body: '{"error":"unauthorized","message":"API key missing, malformed, or revoked"}' });
 
         const result = await runOnce(client);
 
         expect(result.skipped).toBe('api key rejected');
         expect(mockStore.get(ENABLED_KEY)).toBe(false);
+    });
+
+    test('out of credit pauses quietly and resumes by itself after a top-up', async () => {
+        // Unlike a bad key, nothing here needs a person to flip it back on.
+        respond({ status: 402, body: '{"error":"insufficient_credits","message":"Balance exhausted","top_up_url":"https://x"}' });
+
+        const result = await runOnce(client);
+
+        expect(result.skipped).toBe('out of prepaid credit');
+        expect(result.error).toBe('Balance exhausted');
+        expect(mockStore.get(ENABLED_KEY)).toBeUndefined();
+        expect((await readSpend()).calls).toBe(0);
+
+        respond({ tweets: [apiTweet('1')] });
+        expect((await runOnce(client)).posted).toBe(1);
+    });
+
+    test('shows the readable half of their error, not the JSON around it', async () => {
+        respond({ status: 400, body: '{"error":"bad_request","message":"query_too_long","reason":"query_too_long"}' });
+        const result = await runOnce(client);
+        expect(result.error).toBe('query_too_long');
     });
 
     test('a rate limit is treated as weather: no disable, no post, try again later', async () => {
@@ -608,12 +839,16 @@ describe('when the API says no', () => {
     test('a 200 carrying an error body is a failure, not an empty result', async () => {
         // The worst available failure: it would read as "nothing new", so the
         // mirror looks healthy, posts nothing forever, and still pays per poll.
+        // Not documented for this vendor; it happened with the last one.
         respond({ body: JSON.stringify({ status: 'error', msg: 'insufficient credits' }) });
-
         const result = await runOnce(client);
-
         expect(result.skipped).toBe('request failed');
         expect(result.error).toContain('insufficient credits');
+
+        respond({ body: JSON.stringify({ error: 'server_error', message: 'upstream said no' }) });
+        const second = await runOnce(client);
+        expect(second.skipped).toBe('request failed');
+        expect(second.error).toContain('upstream said no');
     });
 
     test('a deleted channel is reported without losing the cursor', async () => {
@@ -643,13 +878,14 @@ function panelState(over = {}) {
         channelId: 'chan-1',
         enabled: true,
         accounts: ['FNFestival', 'HYPEX', 'ShiinaBR'],
-        sinceMs: Date.now() - 60_000,
+        lastPollMs: Date.now() - 60_000,
         budgetUsd: 2,
         style: 'link',
-        spend: { month: '2026-08', usd: 0.12, calls: 800, tweets: 40 },
+        spend: { month: '2026-12', usd: 0.12, calls: 150, tweets: 40 },
         running: true,
-        intervalMs: 10 * 60 * 1000,
-        floorUsdPerMonth: 0.65,
+        intervalMin: 30,
+        intervalMs: 30 * 60 * 1000,
+        floorUsdPerMonth: 1.15,
         ...over,
     };
 }
@@ -699,7 +935,8 @@ describe('projecting the month', () => {
     // the honest clock: 570 checks at ten minutes is four days, not eleven.
     test('a mirror switched on mid-month is not credited with the whole month', () => {
         const spend = { month: '2026-08', usd: 0.0996, calls: 570, tweets: 388 };
-        const projected = panel.projectMonth(spend, new Date('2026-08-11T21:20:00Z'));
+        // The interval it was really running at then.
+        const projected = panel.projectMonth(spend, new Date('2026-08-11T21:20:00Z'), 10 * 60 * 1000);
 
         expect(projected).toBeGreaterThan(0.7);
         expect(projected).toBeLessThan(0.85);
@@ -716,19 +953,61 @@ describe('projecting the month', () => {
         expect(projected).toBeLessThan(0.11);
     });
 
+    test('the projection is per call now: a month of 30-minute checks is about $1.15', () => {
+        // Ten days of checks every half hour, nothing else.
+        const calls = 10 * 48;
+        const spend = { month: '2027-01', usd: calls * COST_PER_CALL_USD, calls, tweets: 0 };
+        const projected = panel.projectMonth(spend, new Date('2027-01-11T00:00:00Z'), 30 * 60 * 1000);
+        expect(projected).toBeGreaterThan(1.15);
+        expect(projected).toBeLessThan(1.25);
+    });
+
     test('the runway is the number a yearly top-up is judged in', () => {
-        // A million credits is $10. At $0.77 a month it is thirteen months.
-        expect(panel.runwayMonths(1_000_000, 0.77)).toBeGreaterThan(12);
-        expect(panel.runwayMonths(1_000_000, 0.77)).toBeLessThan(14);
-        expect(panel.runwayMonths(0, 0.77)).toBeNull();
-        expect(panel.runwayMonths(1_000_000, 0)).toBeNull();
+        // $10.80 at $1.15 a month is about nine months.
+        expect(panel.runwayMonths(10.8, 1.15)).toBeGreaterThan(9);
+        expect(panel.runwayMonths(10.8, 1.15)).toBeLessThan(10);
+        expect(panel.runwayMonths(0, 1.15)).toBeNull();
+        expect(panel.runwayMonths(10.8, 0)).toBeNull();
+    });
+
+    test('each interval on offer is priced the way the vendor bills it', () => {
+        expect(mirror.monthlyUsdAt(20)).toBe(1.73);
+        expect(mirror.monthlyUsdAt(30)).toBe(1.15);
+        expect(mirror.monthlyUsdAt(40)).toBe(0.86);
+        expect(mirror.monthlyUsdAt(60)).toBe(0.58);
     });
 });
 
 describe('what the panel shows', () => {
     test('leads with the missing key, since nothing works without it', () => {
         const { embed } = panel.render(panelState({ hasKey: false }));
-        expect(embed.toJSON().description).toMatch(/TWITTERAPI_KEY/);
+        expect(embed.toJSON().description).toContain(KEY_ENV);
+    });
+
+    test('says how often it checks, from the setting rather than a constant', () => {
+        const { embed } = panel.render(panelState({ intervalMin: 40, intervalMs: 40 * 60_000 }));
+        expect(embed.toJSON().description).toMatch(/every 40 minutes/);
+    });
+
+    test('offers the intervals with their monthly price, the current one selected', () => {
+        const menu = panel.render(panelState({ intervalMin: 40, intervalMs: 40 * 60_000 })).rows
+            .flatMap(r => r.toJSON().components)
+            .find(c => c.custom_id === 'tw_interval');
+        expect(menu.options.map(o => o.value)).toEqual(['20', '30', '40', '60']);
+        expect(menu.options.find(o => o.default).value).toBe('40');
+        expect(menu.options.find(o => o.value === '30').description).toContain('$1.15');
+    });
+
+    test('last checked is when it last asked, not when the newest tweet was posted', () => {
+        const at = Date.UTC(2026, 11, 19, 21, 0);
+        const { embed } = panel.render(panelState({ lastPollMs: at }));
+        const field = embed.toJSON().fields.find(f => f.name === 'Last checked');
+        expect(field.value).toBe(`<t:${Math.floor(at / 1000)}:R>`);
+    });
+
+    test('prices a check honestly: found or not', () => {
+        const { embed } = panel.render(panelState());
+        expect(embed.toJSON().fields.find(f => f.name === 'Per check').value).toBe('$0.0008, found or not');
     });
 
     test('will not offer "check now" when it would fail or cost for nothing', () => {
@@ -741,38 +1020,53 @@ describe('what the panel shows', () => {
         expect(button(panel.render(panelState({ channelId: null })), 'tw_toggle').disabled).toBe(true);
     });
 
-    test('shows spend against the cap, in dollars and in the credits the vendor uses', () => {
-        const { embed } = panel.render(panelState({ spend: { month: '2026-08', usd: 0.123, calls: 820, tweets: 41 } }));
+    test('shows spend against the cap, in dollars, which is all this vendor uses', () => {
+        const { embed } = panel.render(panelState({ spend: { month: '2026-12', usd: 0.123, calls: 1820, tweets: 41 } }));
         const field = embed.toJSON().fields.find(f => /Spent this month/.test(f.name));
         expect(field.value).toContain('$0.1230');
         expect(field.value).toContain('of $2.00');
-        // 100,000 credits to the dollar, which is what the twitterapi.io
-        // dashboard displays; showing only dollars means doing the conversion
-        // by hand every time the two are compared.
-        expect(field.value).toContain('12,300 credits');
+        expect(field.value).toContain('1,820 checks');
+        expect(field.value).not.toMatch(/credits/);
     });
 
-    // He has prepaid a year. The question the panel has to answer stopped
-    // being "how much this month" and became "does this last until next
-    // August", which is a different number entirely.
+    // A prepaid balance changes the question from "how much this month" to
+    // "does this last until next year", which is a different number entirely.
     test('the prepaid balance carries its own runway', () => {
         const { embed } = panel.render(panelState({
-            spend: { month: '2026-08', usd: 0.0996, calls: 570, tweets: 388, posted: 41 },
-            balance: { credits: 999_950, meter: 9_960, atMs: Date.now(), billed: 9_960, counted: 9_960 },
+            spend: { month: '2026-12', usd: 0.0384, calls: 48, tweets: 40, posted: 12 },
+            balance: { usd: 10.8, meter: 0.0384, atMs: Date.now(), billed: 0.0384, counted: 0.0384 },
         }));
         const field = embed.toJSON().fields.find(f => f.name === 'Prepaid balance');
-        expect(field.value).toContain('999,950');
-        expect(field.value).toContain('$10.00');
-        expect(field.value).toMatch(/about \*\*1[0-9] months\*\*/);
+        expect(field.value).toContain('**$10.80** left');
+        expect(field.value).toMatch(/about \*\*\d+ months\*\*/);
         expect(field.value).toContain('the meter is calibrated');
     });
 
-    test('a meter that has drifted says by how much, in their unit', () => {
+    test('before there is a projection, the runway uses the interval price', () => {
         const { embed } = panel.render(panelState({
-            balance: { credits: 900_000, meter: 50_000, atMs: Date.now(), billed: 100_000, counted: 50_000 },
+            spend: { month: '2026-12', usd: 0, calls: 0, tweets: 0 },
+            balance: { usd: 10.8, meter: 0, atMs: Date.now(), billed: 0, counted: 0 },
         }));
         const field = embed.toJSON().fields.find(f => f.name === 'Prepaid balance');
-        expect(field.value).toContain('they are ahead by 50,000');
+        // $10.80 at $1.15 a month.
+        expect(field.value).toContain('about **9 months**');
+    });
+
+    test('a meter that has drifted says by how much, in dollars', () => {
+        const { embed } = panel.render(panelState({
+            balance: { usd: 9, meter: 0.05, atMs: Date.now(), billed: 0.1, counted: 0.05 },
+        }));
+        const field = embed.toJSON().fields.find(f => f.name === 'Prepaid balance');
+        expect(field.value).toContain('they are ahead by $0.0500');
+    });
+
+    test('one call of difference is timing, not drift', () => {
+        // A check can land between their reading and ours.
+        const { embed } = panel.render(panelState({
+            balance: { usd: 9, meter: 0.0016, atMs: Date.now(), billed: 0.0024, counted: 0.0016 },
+        }));
+        const field = embed.toJSON().fields.find(f => f.name === 'Prepaid balance');
+        expect(field.value).toContain('the meter is calibrated');
     });
 
     test('no balance yet means no block, rather than a block full of nothing', () => {
@@ -782,10 +1076,11 @@ describe('what the panel shows', () => {
 
     test('the floor rides beside the projection, since one contradicting the other is the bug', () => {
         const { embed } = panel.render(panelState({
-            spend: { month: '2026-08', usd: 0.0996, calls: 570, tweets: 388, posted: 41 },
+            spend: { month: '2026-12', usd: 0.0384, calls: 48, tweets: 388, posted: 41 },
         }));
         const field = embed.toJSON().fields.find(f => /Spent this month/.test(f.name));
-        expect(field.value).toContain('floor is $0.65');
+        expect(field.value).toContain('floor is $1.15');
+        expect(field.value).toContain('every 30 minutes');
         expect(field.value).toContain('388 fetched · 41 posted');
     });
 
@@ -913,11 +1208,11 @@ describe('remembering what it posted', () => {
 
 // ── Proving it works ────────────────────────────────────────────────────────
 //
-// "0 posts fetched" is what a healthy mirror looks like on a quiet quarter of
-// an hour and what a broken one looks like forever. twitterapi.io's own call
-// log does not separate them either: it showed no calls at all for a request
-// that had demonstrably been billed. So the bot has to answer the question
-// itself, with a window wide enough that silence means something.
+// "0 posts fetched" is what a healthy mirror looks like on a quiet half hour
+// and what a broken one looks like forever. The last vendor's call log did not
+// separate them either: it showed no calls at all for a request that had
+// demonstrably been billed. So the bot has to answer the question itself, with
+// a window wide enough that silence means something.
 
 describe('the test fetch', () => {
     test('reaches back hours, not minutes, so silence is a real signal', async () => {
@@ -951,7 +1246,17 @@ describe('the test fetch', () => {
         respond({ tweets: [apiTweet('1'), apiTweet('2'), apiTweet('3')] });
         const r = await mirror.testFetch();
 
-        expect(r.spend.usd).toBeCloseTo(3 * COST_PER_UNIT_USD, 8);
+        expect(r.spend.usd).toBeCloseTo(COST_PER_CALL_USD, 8);
+    });
+
+    test('names a rejected key and an empty balance in words', async () => {
+        respond({ status: 401, body: '{"error":"unauthorized","message":"bad key"}' });
+        expect((await mirror.testFetch()).reason).toMatch(/key was rejected/);
+
+        respond({ status: 402, body: '{"error":"insufficient_credits","message":"empty"}' });
+        expect((await mirror.testFetch()).reason).toMatch(/out of prepaid credit/);
+        // Neither one switches the mirror off: a test is not a poll.
+        expect(mockStore.get(ENABLED_KEY)).toBeUndefined();
     });
 
     test('breaks the count down per handle, so one dead account is visible', async () => {
@@ -971,11 +1276,11 @@ describe('the test fetch', () => {
     });
 
     test('refuses to run without a key rather than reporting a false negative', async () => {
-        delete process.env.TWITTERAPI_KEY;
+        delete process.env.TWITTERAPIS_KEY;
         const r = await mirror.testFetch();
 
         expect(r.ok).toBe(false);
-        expect(r.reason).toBe('no TWITTERAPI_KEY set');
+        expect(r.reason).toBe('no TWITTERAPIS_KEY set');
         expect(global.fetch).not.toHaveBeenCalled();
     });
 });
@@ -986,7 +1291,7 @@ describe('reading the test out loud', () => {
     test('calls six hours of silence suspicious, and shows the query', () => {
         const text = testReport({
             ok: true, hoursBack: 6, found: 0, perAccount: {}, newest: null,
-            query: '(from:HYPEX) -filter:replies since_time:1', silent: ['HYPEX'], callUsd: 0.00015, budgetUsd: 2, spend: { usd: 0.0003 },
+            query: '(from:HYPEX) -filter:replies since_time:1', silent: ['HYPEX'], callUsd: 0.0008, budgetUsd: 2, spend: { usd: 0.0016 },
         });
         expect(text).toMatch(/Found nothing/);
         expect(text).toMatch(/wrong handle|rejected query/);
@@ -999,7 +1304,7 @@ describe('reading the test out loud', () => {
             perAccount: { HYPEX: 3, ShiinaBR: 1 },
             newest: { atMs: 1754000000000, text: 'a leak https://t.co/abc123', url: 'https://fxtwitter.com/HYPEX/status/1' },
             silent: ['FNFestival'],
-            query: 'q', callUsd: 0.0006, budgetUsd: 2, spend: { usd: 0.0009 },
+            query: 'q', callUsd: 0.0008, budgetUsd: 2, spend: { usd: 0.0016 },
         });
         expect(text).toMatch(/Found 4 posts/);
         expect(text).toContain('@HYPEX 3');
@@ -1007,7 +1312,7 @@ describe('reading the test out loud', () => {
     });
 
     test('turns a missing key into the instruction that fixes it', () => {
-        expect(testReport({ ok: false, reason: 'no TWITTERAPI_KEY set' })).toMatch(/Railway/);
+        expect(testReport({ ok: false, reason: `no ${KEY_ENV} set` })).toMatch(/Railway/);
     });
 });
 
@@ -1018,7 +1323,7 @@ describe('the money line in the test report', () => {
         ok: true, hoursBack: 6, found: 7,
         perAccount: { HYPEX: 3, ShiinaBR: 4 }, silent: [],
         newest: { atMs: 1754000000000, text: 'x', url: 'https://fxtwitter.com/HYPEX/status/1' },
-        query: 'q', callUsd: 0.00105, budgetUsd: 2, spend: { usd: 0.0016 },
+        query: 'q', callUsd: 0.0008, budgetUsd: 2, spend: { usd: 0.0024 },
         ...over,
     });
 
@@ -1027,8 +1332,8 @@ describe('the money line in the test report', () => {
         // cumulative figure. On the only feature in the bot that spends real
         // money, that is the wrong number under the wrong name.
         const text = report();
-        expect(text).toContain('This check: $0.00105');
-        expect(text).toContain('Month so far: $0.0016');
+        expect(text).toContain('This check: $0.0008');
+        expect(text).toContain('Month so far: $0.0024');
     });
 
     test('quotes the real cap rather than assuming it is still two dollars', () => {
@@ -1070,15 +1375,15 @@ describe('spotting a handle that never answers', () => {
         respond({ tweets: [apiTweet('1'), apiTweet('2'), apiTweet('3')] });
         const r = await mirror.testFetch();
 
-        expect(r.callUsd).toBeCloseTo(3 * COST_PER_UNIT_USD, 8);
-        expect(r.spend.usd).toBeCloseTo(3 * COST_PER_UNIT_USD, 8);
+        expect(r.callUsd).toBeCloseTo(COST_PER_CALL_USD, 8);
+        expect(r.spend.usd).toBeCloseTo(COST_PER_CALL_USD, 8);
 
         // Second call: the running total moves, the per-call figure does not.
         respond({ tweets: [apiTweet('4')] });
         const r2 = await mirror.testFetch();
 
-        expect(r2.callUsd).toBeCloseTo(COST_PER_UNIT_USD, 8);
-        expect(r2.spend.usd).toBeCloseTo(4 * COST_PER_UNIT_USD, 8);
+        expect(r2.callUsd).toBeCloseTo(COST_PER_CALL_USD, 8);
+        expect(r2.spend.usd).toBeCloseTo(2 * COST_PER_CALL_USD, 8);
     });
 });
 

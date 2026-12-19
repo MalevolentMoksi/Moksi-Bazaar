@@ -7,13 +7,14 @@
  *
  * This is the only panel in the bot whose settings cost money, so the spend
  * line is not a footnote. It shows what has been spent, what it is on track to
- * spend, and the same credit figure twitterapi.io's own dashboard shows, so
- * the two can be compared without arithmetic.
+ * spend, and the vendor's own balance in the same dollars, so the two can be
+ * compared without arithmetic. The check interval lives here too, because
+ * every check is billed and the interval is therefore the price.
  */
 
 const {
     SlashCommandBuilder, PermissionFlagsBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
-    ChannelSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle,
+    ChannelSelectMenuBuilder, StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle,
     ChannelType, MessageFlags, PermissionsBitField,
 } = require('discord.js');
 
@@ -21,9 +22,9 @@ const { setSpeakConfigValue } = require('../../utils/db.js');
 const { OWNER_REJECTION_JOKES, isOwner, EMBED_COLORS } = require('../../utils/constants');
 const { ui, retireControls, isV2Message } = require('../../utils/ui/panel');
 const {
-    runOnce, testFetch, mirrorStatus,
-    CHANNEL_KEY, ENABLED_KEY, ACCOUNTS_KEY, BUDGET_KEY, STYLE_KEY,
-    COST_PER_UNIT_USD,
+    runOnce, testFetch, mirrorStatus, monthlyUsdAt,
+    CHANNEL_KEY, ENABLED_KEY, ACCOUNTS_KEY, BUDGET_KEY, STYLE_KEY, INTERVAL_KEY,
+    INTERVAL_CHOICES_MIN, DEFAULT_INTERVAL_MIN, COST_PER_CALL_USD, KEY_ENV,
 } = require('../../utils/tweetMirror');
 const logger = require('../../utils/logger');
 
@@ -38,8 +39,6 @@ const MAX_ACCOUNTS = 10;
  * it bills for stays under a cent.
  */
 const TEST_HOURS = 6;
-/** twitterapi.io prices everything in credits; 100,000 of them cost a dollar. */
-const CREDITS_PER_USD = 100_000;
 
 /** "@HYPEX, ShiinaBR ,, FNFestival" becomes three clean handles. */
 function parseAccounts(input) {
@@ -85,12 +84,9 @@ function bar(fraction, width = 14) {
 }
 
 /**
- * What this month ends at if the rest of it looks like the part already spent.
- * Returns null early in the month, when the sample is too small to mean
- * anything and a projection would just be a scary number.
- */
-/**
  * What this month ends at, from how long the mirror has ACTUALLY been polling.
+ * Returns null early on, when the sample is too small to mean anything and a
+ * projection would just be a scary number.
  *
  * This used to divide by the days elapsed in the calendar month, which is only
  * right if the mirror ran from the 1st. Switched on partway through August it
@@ -103,8 +99,12 @@ function bar(fraction, width = 14) {
  * running longer than the month is old; the smaller of the two is the window
  * the money was actually spent over. No stored start time, so it corrects
  * itself for the month already in progress.
+ *
+ * Known blur: a month in which the interval changed counts every call at the
+ * current interval, so it can understate how long the mirror ran. The calendar
+ * cap below still holds, and the next month starts clean.
  */
-function projectMonth(spend, now = new Date(), intervalMs = 10 * 60 * 1000) {
+function projectMonth(spend, now = new Date(), intervalMs = DEFAULT_INTERVAL_MIN * 60 * 1000) {
     const spentUsd = Number(spend?.usd ?? spend) || 0;
     if (spentUsd <= 0) return null;
 
@@ -120,31 +120,33 @@ function projectMonth(spend, now = new Date(), intervalMs = 10 * 60 * 1000) {
 }
 
 /**
- * How long the prepaid credits last at the rate actually observed.
+ * How long the prepaid balance lasts at the rate actually observed.
  * Returned in months, because that is the unit a yearly top-up is judged in.
  */
-function runwayMonths(credits, usdPerMonth) {
+function runwayMonths(usdLeft, usdPerMonth) {
     const perMonth = Number(usdPerMonth) || 0;
-    const left = Number(credits) || 0;
+    const left = Number(usdLeft) || 0;
     if (perMonth <= 0 || left <= 0) return null;
-    return left / (perMonth * CREDITS_PER_USD);
+    return left / perMonth;
 }
+
+/** Small sums need four places; anything a person would top up needs two. */
+const money = usd => `$${Number(usd) < 1 ? Number(usd).toFixed(4) : Number(usd).toFixed(2)}`;
 
 /**
  * The balance block: what is left, how long it lasts, and whether this panel's
  * own arithmetic still agrees with the vendor's ledger.
  *
- * That last line is the point. The vendor's usage page is sampled and admits
- * it; the balance is exact. Comparing the two since the last top-up is the
- * only way to know this panel can be trusted a year from now, and it costs
- * nothing but a subtraction.
+ * That last line is the point. The vendor's ledger is exact; this panel's
+ * meter is arithmetic. Comparing the two is the only way to know this panel
+ * can be trusted a year from now, and it costs nothing but a subtraction.
  */
 function balanceLines(s, projectedUsd) {
     const b = s.balance;
-    const usd = b.credits / CREDITS_PER_USD;
-    const months = runwayMonths(b.credits, projectedUsd);
+    // Before there is a projection, the interval's own price is the best guess.
+    const months = runwayMonths(b.usd, projectedUsd ?? s.floorUsdPerMonth);
     const lines = [
-        `**${b.credits.toLocaleString('en-US')}** credits left (**$${usd.toFixed(2)}**)`
+        `**$${b.usd.toFixed(2)}** left`
         + (months
             ? months >= 24
                 ? ' · years of runway at this rate'
@@ -154,13 +156,15 @@ function balanceLines(s, projectedUsd) {
 
     if (b.counted > 0 || b.billed > 0) {
         const gap = b.billed - b.counted;
-        const off = b.billed > 0 ? Math.abs(gap) / b.billed : 0;
+        const off = b.billed > 0 ? Math.abs(gap) / b.billed : 1;
         lines.push(
-            `-# since the last top-up they billed ${b.billed.toLocaleString('en-US')} credits and this panel counted `
-            + `${b.counted.toLocaleString('en-US')}: `
-            + (off <= 0.02
+            `-# since this panel started comparing, they billed ${money(b.billed)} and it counted `
+            + `${money(b.counted)}: `
+            // Within 2%, or within one call, since a single check made
+            // between their reading and ours is not drift.
+            + (off <= 0.02 || Math.abs(gap) <= COST_PER_CALL_USD + 1e-9
                 ? 'the meter is calibrated'
-                : `${gap > 0 ? 'they are ahead' : 'this panel is ahead'} by ${Math.abs(gap).toLocaleString('en-US')}`)
+                : `${gap > 0 ? 'they are ahead' : 'this panel is ahead'} by ${money(Math.abs(gap))}`)
         );
     } else {
         lines.push('-# the meter starts comparing itself against this balance from the next check');
@@ -207,14 +211,13 @@ function render(s) {
     else if (!s.hasKey) colour = EMBED_COLORS.WARNING;
 
     let headline;
-    if (!s.hasKey) headline = '⚠️ No `TWITTERAPI_KEY` set, so nothing is fetched. Add it in Railway and redeploy.';
+    if (!s.hasKey) headline = `⚠️ No \`${KEY_ENV}\` set, so nothing is fetched. Add it in Railway and redeploy.`;
     else if (!s.channelId) headline = 'Pick a channel below and it starts within a minute.';
     else if (overBudget) headline = `🔴 **Monthly cap reached.** Paused until ${s.spend.month === new Date().toISOString().slice(0, 7) ? 'next month' : 'the cap is raised'}, or raise it below.`;
     else if (!s.enabled) headline = 'Switched off. Nothing is fetched, so nothing is spent.';
     else headline = `Watching ${s.accounts.length} account${s.accounts.length === 1 ? '' : 's'} in one request every ${s.intervalMs / 60000} minutes.`;
 
     const pct = s.budgetUsd > 0 ? s.spend.usd / s.budgetUsd : 0;
-    const credits = Math.round(s.spend.usd * CREDITS_PER_USD);
     const projected = projectMonth(s.spend, new Date(), s.intervalMs);
 
     const embed = new EmbedBuilder()
@@ -255,14 +258,14 @@ function render(s) {
                     // Locale pinned: bare toLocaleString() follows the host, so
                     // this panel would group digits differently on Railway than
                     // it does on a French Windows box.
-                    `${credits.toLocaleString('en-US')} credits · ${s.spend.calls} checks · `
-                        + `${s.spend.tweets} fetched · ${s.spend.posted ?? 0} posted`,
+                    `${s.spend.calls.toLocaleString('en-US')} checks · `
+                        + `${s.spend.tweets.toLocaleString('en-US')} fetched · ${s.spend.posted ?? 0} posted`,
                     projected
-                        // The floor rides along with the projection now. The two
+                        // The floor rides along with the projection. The two
                         // disagreeing is what a broken projection looks like.
                         ? `On track for **$${projected.toFixed(2)}** this month${projected > s.budgetUsd ? ' ⚠️ over cap' : ''}`
-                          + `\n-# floor is $${s.floorUsdPerMonth.toFixed(2)}: a whole month of checks that find nothing`
-                        : `A month of empty checks costs about $${s.floorUsdPerMonth.toFixed(2)}`,
+                          + `\n-# floor is $${s.floorUsdPerMonth.toFixed(2)}: a check every ${s.intervalMin} minutes, found or not`
+                        : `A month of checks every ${s.intervalMin} minutes costs about $${s.floorUsdPerMonth.toFixed(2)}`,
                 ].join('\n'),
                 inline: false,
             },
@@ -272,13 +275,16 @@ function render(s) {
                 inline: false,
             }] : []),
             {
+                // The time of the last search, not the newest tweet's time,
+                // which is what the cursor holds and what this used to show:
+                // "12 hours ago" on a mirror that had checked ten minutes ago.
                 name: 'Last checked',
-                value: s.sinceMs ? `<t:${Math.floor(s.sinceMs / 1000)}:R>` : 'never',
+                value: s.lastPollMs ? `<t:${Math.floor(s.lastPollMs / 1000)}:R>` : 'never',
                 inline: true,
             },
             {
                 name: 'Per check',
-                value: `$${COST_PER_UNIT_USD.toFixed(5)} when nothing is new`,
+                value: `$${COST_PER_CALL_USD.toFixed(4)}, found or not`,
                 inline: true,
             },
         );
@@ -318,9 +324,27 @@ function render(s) {
                 .setLabel(s.style === 'embed' ? 'Use fxtwitter links' : 'Use built-in embeds')
                 .setStyle(ButtonStyle.Secondary)
         ),
+        new ActionRowBuilder().addComponents(intervalMenu(s.intervalMin)),
     ];
 
     return { embed, rows };
+}
+
+/**
+ * The interval picker, with each choice's price on it. Every check is billed,
+ * so the interval IS the monthly cost, and choosing one without seeing that
+ * would be choosing blind.
+ */
+function intervalMenu(current) {
+    return new StringSelectMenuBuilder()
+        .setCustomId('tw_interval')
+        .setPlaceholder('How often to check')
+        .addOptions(INTERVAL_CHOICES_MIN.map(min => ({
+            label: `Every ${min} minutes`,
+            description: `About $${monthlyUsdAt(min).toFixed(2)} a month, plus busy-day extra pages`,
+            value: String(min),
+            default: min === current,
+        })));
 }
 
 /**
@@ -336,13 +360,13 @@ function testReport(r) {
     if (!r.ok) {
         return `❌ Could not test: ${r.reason}.`
             + (r.error ? `\n\`${String(r.error).slice(0, 250)}\`` : '')
-            + (r.reason === 'no TWITTERAPI_KEY set'
+            + (r.reason === `no ${KEY_ENV} set`
                 ? '\nSet it in Railway and redeploy.'
                 : '');
     }
 
     const head = `Looked back **${r.hoursBack}h**. `;
-    const cost = `\n-# This check: $${r.callUsd.toFixed(5)}. `
+    const cost = `\n-# This check: $${r.callUsd.toFixed(4)}. `
         + `Month so far: $${r.spend.usd.toFixed(4)} of $${r.budgetUsd.toFixed(2)}.`;
 
     if (r.found === 0) {
@@ -469,6 +493,14 @@ module.exports = {
                     const { enabled } = await mirrorStatus();
                     await setSpeakConfigValue(ENABLED_KEY, !enabled);
                     logger.info('[TWEETS] Toggled', { enabled: !enabled, by: i.user.id });
+                    return refresh(i);
+                }
+
+                if (id === 'tw_interval') {
+                    const min = Number(i.values?.[0]);
+                    if (!INTERVAL_CHOICES_MIN.includes(min)) return i.deferUpdate().catch(() => {});
+                    await setSpeakConfigValue(INTERVAL_KEY, min);
+                    logger.info('[TWEETS] Interval set', { minutes: min, by: i.user.id });
                     return refresh(i);
                 }
 

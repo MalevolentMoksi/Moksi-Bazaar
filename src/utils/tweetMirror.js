@@ -10,16 +10,18 @@
  * have the id of; it cannot tell you that one exists. Both leakers do hold
  * real Bluesky handles, and both stopped posting to them in late 2024.
  *
- * So this pays twitterapi.io, and the entire design is about paying as little
- * as possible.
+ * So this pays a third-party search API, and the entire design is about paying
+ * as little as possible.
  *
- * The lever is Advanced Search. It bills $0.00015 per request as a floor and
- * $0.00015 per tweet returned, so ONE query covering every account at once,
- * with since_time pinned to the last check, costs the bare floor on every poll
- * that finds nothing. Most polls find nothing. Their per-user "last tweets"
- * endpoint bills a full page of 20 whether or not anything is new, which is
- * why their own docs warn you off it: polling that way costs about $78/month
- * for three accounts, against roughly $0.65 for this.
+ * The vendor is TwitterAPIs (api.twitterapis.com). The first one,
+ * twitterapi.io, shut down for good on 2026-12-19, which is the risk every
+ * vendor here carries: they all read X without X's blessing. That is why the
+ * vendor sits behind searchOnce() and fetchBalance() and nothing else.
+ *
+ * TwitterAPIs bills a flat $0.0008 per search call, whatever it returns, so
+ * ONE query covering every account at once is still the lever: five accounts
+ * cost the same as one. Because empty calls are billed too, the interval is
+ * now the whole price dial, and it is a setting rather than a constant.
  *
  * The spend cap is enforced, not advisory. It is read before every request and
  * the poller goes quiet for the rest of the month once it is hit.
@@ -37,42 +39,56 @@ const {
 const logger = require('./logger');
 const health = require('./health');
 
-const API_URL = 'https://api.twitterapi.io/twitter/tweet/advanced_search';
+/**
+ * A new name rather than the old TWITTERAPI_KEY. The old key belongs to a dead
+ * vendor, and sent here it would earn a 401, which switches the mirror off.
+ */
+const KEY_ENV = 'TWITTERAPIS_KEY';
+const apiKey = () => process.env[KEY_ENV] || null;
+
+const API_ROOT = 'https://api.twitterapis.com';
+const API_URL = `${API_ROOT}/twitter/tweet/advanced_search`;
 const API_TIMEOUT_MS = 20_000;
-/** The vendor's own advice on a 502/503/504: retry in a few seconds. */
+/**
+ * Their docs say 502, 503 and 504 mean "nothing was served or charged", so
+ * the one retry is free.
+ */
 const RETRY_DELAY_MS = 4_000;
 const RETRYABLE_STATUS = new Set([502, 503, 504]);
 
-/** What twitterapi.io charges per billing unit: one request, or one tweet. */
-const COST_PER_UNIT_USD = 0.00015;
-/** Their own unit. A dollar is 100,000 of them, so a unit is 15. */
-const CREDITS_PER_USD = 100_000;
-const CREDITS_PER_UNIT = Math.round(COST_PER_UNIT_USD * CREDITS_PER_USD);
+/**
+ * What one search call costs, found or not. Their FAQ: "Empty calls are
+ * billed too." Rate limits (429) and 5xx are not billed, and this only counts
+ * calls that came back 2xx, so the meter matches the invoice.
+ */
+const COST_PER_CALL_USD = 0.0008;
 
 /**
- * The vendor's own balance, which is the only exact number in this system.
- *
- * Their usage page says so itself: "Usage shown here is sampled and can
- * significantly undercount actual consumption." It showed 13 calls against the
- * 570 this bot had actually made. The credit balance is the ledger, and this
- * endpoint is how to read it.
- *
- * Whether the call itself costs anything is undocumented. It is only made when
- * the panel is opened, and the reconciliation below would show it as drift if
- * it did, which is a cheaper way to find out than asking.
+ * The vendor's own ledger, which is the only exact number in this system.
+ * Free to call, and both figures are in dollars despite being named
+ * credits_remaining and credits_used. The same response carries the account's
+ * email and name; neither is read, kept or logged.
  */
-const ACCOUNT_URL = 'https://api.twitterapi.io/oapi/my/info';
+const ACCOUNT_URL = `${API_ROOT}/account/me`;
 const BALANCE_TTL_MS = 5 * 60 * 1000;
 
 /**
- * Ten minutes. The cost is almost entirely per-request, so the interval is the
- * price dial: five minutes roughly doubles the bill for five minutes less
- * latency on a leak. Ten stays under the ceiling even if these accounts post
- * far more than they currently do.
+ * How often a poll happens, in minutes, chosen in the panel.
+ *
+ * Every call is billed, so this IS the price: a month of 30-minute checks is
+ * 1,440 calls, about $1.15. Ten-minute checks would be $3.46, over the $2 the
+ * mirror is meant to cost. The choices stop at 20 because nothing faster fits.
  */
-const POLL_INTERVAL_MS = 10 * 60 * 1000;
-/** First poll shortly after boot, not a full interval later. */
-const FIRST_POLL_DELAY_MS = 60 * 1000;
+const INTERVAL_CHOICES_MIN = [20, 30, 40, 60];
+const DEFAULT_INTERVAL_MIN = 30;
+/**
+ * How often the scheduler asks "is a poll due". A DB read (cached for 30s)
+ * rather than an API call, so asking every minute costs nothing, and it is
+ * what lets a new interval take effect without a restart.
+ */
+const SCHEDULER_TICK_MS = 60 * 1000;
+/** Ticks land on minute boundaries; this stops a poll slipping a whole tick late. */
+const DUE_SLACK_MS = 30 * 1000;
 
 /**
  * How far back a poll will ever look. Without this, a bot that was down for
@@ -82,33 +98,48 @@ const FIRST_POLL_DELAY_MS = 60 * 1000;
 const MAX_LOOKBACK_MS = 2 * 60 * 60 * 1000;
 /** On the very first poll, with no stored cursor, reach back only this far. */
 const FIRST_RUN_LOOKBACK_MS = 15 * 60 * 1000;
-/** Ceiling on messages per poll, so a burst cannot turn into a wall of posts. */
-const MAX_POSTS_PER_TICK = 10;
+/**
+ * Ceiling on messages per poll, so a burst cannot turn into a wall of posts.
+ *
+ * One per minute of interval, which keeps the hourly ceiling where it was
+ * when this polled every ten minutes with a cap of ten. A flat cap would have
+ * quietly tripled the losses on an update day just because checks got rarer.
+ */
+const postCapFor = intervalMin => Math.max(10, Math.round(Number(intervalMin) || DEFAULT_INTERVAL_MIN));
 
 /**
- * How many results Advanced Search puts on one page.
+ * How many results one search page holds. Their docs: the page is "fixed at
+ * about 20", and `count` is "accepted but not honoured".
  *
- * Used only to decide whether `has_next_page` is worth believing. That flag
- * comes back true on almost every response this vendor sends, including ones
- * carrying a single tweet, so on its own it means nothing. It is only
- * meaningful when the page came back FULL: results arrive newest first, so a
- * genuine second page holds tweets older than everything on the first, and
- * the cursor is about to move past them. A page that came back short
- * exhausted the window and has nothing behind it.
- *
- * Nothing functional hangs on this number. It decides what gets logged, and
- * posts are delivered or dropped identically either way.
+ * A page this full probably has more behind it, so the poll asks for the next
+ * one. A shorter page exhausted the window. "About" is why the bar is a little
+ * under 20: a page trimmed to 19 is still a full page. The bar matters because
+ * every page is another billed call, and asking for a second page whenever a
+ * cursor exists would roughly double the bill on any poll that found anything.
  */
 const SEARCH_PAGE_SIZE = 20;
+const FULL_PAGE_MIN = 18;
+/**
+ * Pages per poll at most. Three pages is about 60 posts, the cap at a 60-minute
+ * interval, so a burst that big is read whole; anything bigger is logged.
+ */
+const MAX_PAGES = 3;
 
 const CHANNEL_KEY = 'tweet_mirror_channel_id';
 const ENABLED_KEY = 'tweet_mirror_enabled';
 const ACCOUNTS_KEY = 'tweet_mirror_accounts';
 const SINCE_KEY = 'tweet_mirror_since_ms';
 const SPEND_KEY = 'tweet_mirror_spend';
-const BALANCE_KEY = 'tweet_mirror_balance';
+/**
+ * A new key because the old one holds twitterapi.io credits (100,000 to the
+ * dollar). Read against a balance in dollars it would report $720,000 billed.
+ */
+const BALANCE_KEY = 'tweet_mirror_balance_usd';
 const BUDGET_KEY = 'tweet_mirror_budget_usd';
 const STYLE_KEY = 'tweet_mirror_style';
+const INTERVAL_KEY = 'tweet_mirror_interval_min';
+/** When a search was last sent. The cursor is not this: it is the newest tweet seen. */
+const LAST_POLL_KEY = 'tweet_mirror_last_poll_ms';
 
 const DEFAULT_ACCOUNTS = ['FNFestival', 'HYPEX', 'ShiinaBR'];
 const DEFAULT_BUDGET_USD = 2.0;
@@ -143,10 +174,9 @@ const LINK_HOSTS = ['fxtwitter.com', 'vxtwitter.com', 'girlcockx.com'];
 const EMBED_GRACE_MS = 5_000;
 
 let timer = null;
-let firstTimer = null;
 /**
- * Conditions already reported. A poller that runs every ten minutes forever
- * will say the same thing 4,000 times a month otherwise, and a log nobody can
+ * Conditions already reported. A poller that runs every half hour forever
+ * will say the same thing 1,400 times a month otherwise, and a log nobody can
  * skim is a log nobody reads. Each condition is announced once and stays quiet
  * until it actually clears.
  */
@@ -207,7 +237,10 @@ function normalizeTweet(raw) {
     const parsed = Date.parse(raw.createdAt ?? raw.created_at ?? '');
     const atMs = Number.isFinite(parsed) ? parsed : Date.now();
 
-    const media = raw.extendedEntities?.media ?? raw.entities?.media ?? [];
+    // TwitterAPIs documents snake_case extended_entities.media plus a `media`
+    // alias at the top level; the camelCase one is the old vendor's shape.
+    const media = raw.extended_entities?.media ?? raw.extendedEntities?.media
+        ?? (Array.isArray(raw.media) ? raw.media : null) ?? raw.entities?.media ?? [];
     const photo = Array.isArray(media)
         ? media.find(m => (m?.type ?? 'photo') === 'photo')?.media_url_https ?? null
         : null;
@@ -217,7 +250,7 @@ function normalizeTweet(raw) {
         id: String(id),
         handle: String(handle),
         name: author.name ?? String(handle),
-        avatar: author.profilePicture ?? author.profile_image_url_https ?? null,
+        avatar: author.profile_image_url ?? author.profilePicture ?? author.profile_image_url_https ?? null,
         text: typeof raw.text === 'string' ? raw.text : '',
         atMs,
         photo,
@@ -335,17 +368,19 @@ function monthKey(at = new Date()) {
  *
  * Two containers overlapping during a deploy can each read-modify-write this
  * and lose a fraction of a cent of accounting. That is tolerable: this is a
- * brake, not a ledger, and the real invoice lives at twitterapi.io.
+ * brake, not a ledger, and the real invoice lives with the vendor.
  *
  * `lifetime` is the exception and does NOT reset with the month. It is the
- * only thing the vendor's balance can be reconciled against, and a counter
+ * only thing the vendor's ledger can be reconciled against, and a counter
  * that restarts every month can only be compared for four weeks at a time.
+ * It is in dollars; the old vendor's `lifetime.credits` is left where it lies
+ * and never read, so the two meters cannot mix.
  */
 async function readSpend() {
     const stored = await getSpeakConfigValue(SPEND_KEY, null);
     const month = monthKey();
     const lifetime = {
-        credits: Number(stored?.lifetime?.credits) || 0,
+        usd: Number(stored?.lifetime?.usd) || 0,
         sinceMs: Number(stored?.lifetime?.sinceMs) || 0,
     };
     if (!stored || stored.month !== month) {
@@ -361,19 +396,23 @@ async function readSpend() {
     };
 }
 
-async function recordSpend(tweetsReturned, { now = Date.now() } = {}) {
+/**
+ * Books what a poll cost. Flat per call: a call that returns nothing costs
+ * exactly what a call that returns twenty does, so tweets are counted for the
+ * panel and never priced.
+ */
+async function recordSpend(tweetsReturned, { calls = 1, now = Date.now() } = {}) {
     const spend = await readSpend();
-    // A request that returns nothing still bills the floor, and a request that
-    // returns tweets bills per tweet rather than both.
-    const units = Math.max(1, tweetsReturned);
+    const n = Math.max(0, Math.floor(Number(calls) || 0));
+    const cost = n * COST_PER_CALL_USD;
     const next = {
         month: spend.month,
-        usd: Number((spend.usd + units * COST_PER_UNIT_USD).toFixed(6)),
-        calls: spend.calls + 1,
+        usd: Number((spend.usd + cost).toFixed(6)),
+        calls: spend.calls + n,
         tweets: spend.tweets + Math.max(0, tweetsReturned),
         posted: spend.posted,
         lifetime: {
-            credits: spend.lifetime.credits + units * CREDITS_PER_UNIT,
+            usd: Number((spend.lifetime.usd + cost).toFixed(6)),
             sinceMs: spend.lifetime.sinceMs || now,
         },
     };
@@ -397,21 +436,31 @@ async function recordPosted(count) {
     return next;
 }
 
-/** The vendor's balance, as a number of credits, or null if unreachable. */
-async function fetchBalance(apiKey) {
+/**
+ * The vendor's ledger, in dollars, or null if unreachable.
+ *
+ * `usd` is what is left. `usedUsd` is everything ever spent on the account,
+ * which only goes up, so it is the better thing to audit against: a top-up
+ * changes the balance but leaves it alone. Only these two numbers are taken
+ * from the response; the email and name beside them are dropped here.
+ */
+async function fetchBalance(key) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
     try {
         const res = await fetch(ACCOUNT_URL, {
-            headers: { 'X-API-Key': apiKey },
+            headers: { Authorization: `Bearer ${key}` },
             signal: controller.signal,
         });
         if (!res.ok) return null;
         const data = await res.json().catch(() => null);
-        // Documented flat, but every other endpoint on this host wraps its
-        // payload in {status, data, msg}, so read both.
-        const credits = Number(data?.recharge_credits ?? data?.data?.recharge_credits);
-        return Number.isFinite(credits) ? { credits } : null;
+        // Documented flat; the {data: ...} read is insurance against the
+        // envelope other endpoints on other hosts have used.
+        const body = data?.data && typeof data.data === 'object' ? data.data : data;
+        const usd = Number(body?.credits_remaining);
+        if (!Number.isFinite(usd)) return null;
+        const used = Number(body?.credits_used);
+        return { usd, usedUsd: Number.isFinite(used) ? used : null };
     } catch {
         return null;
     } finally {
@@ -420,36 +469,39 @@ async function fetchBalance(apiKey) {
 }
 
 /**
- * The balance, plus whether this bot's own meter agrees with it.
+ * The balance, plus whether this bot's own meter agrees with the vendor's.
  *
- * The reference point is the last time the balance went UP, which is a top-up.
- * From there both numbers only fall, so "they billed X, we counted Y" is a
- * real audit rather than a snapshot: it answers, permanently and without
- * anybody doing arithmetic, whether the panel can be trusted for a year.
+ * Audited against a number that only ever rises: their `credits_used` when
+ * they send it, otherwise the balance turned upside down (which rises as money
+ * is spent and drops at a top-up, so a drop moves the reference instead of
+ * reading as a refund). From the reference point both meters only climb, so
+ * "they billed X, we counted Y" is a real audit rather than a snapshot.
  */
-async function accountBalance(apiKey, { now = Date.now(), force = false } = {}) {
-    if (!apiKey) return null;
+async function accountBalance(key, { now = Date.now(), force = false } = {}) {
+    if (!key) return null;
     const stored = await getSpeakConfigValue(BALANCE_KEY, null);
     if (!force && stored && now - Number(stored.atMs || 0) < BALANCE_TTL_MS) return stored;
 
-    const fresh = await fetchBalance(apiKey);
+    const fresh = await fetchBalance(key);
     // Keep the last known reading rather than blanking the panel over a blip.
     if (!fresh) return stored;
 
     const spend = await readSpend();
-    const meter = spend.lifetime.credits;
-    const toppedUp = stored?.ref && fresh.credits > Number(stored.ref.credits);
-    const ref = (!stored?.ref || toppedUp)
-        ? { credits: fresh.credits, meter, atMs: now }
-        : stored.ref;
+    const meter = spend.lifetime.usd;
+    const ledger = fresh.usedUsd ?? -fresh.usd;
+    const kind = fresh.usedUsd === null ? 'balance' : 'used';
+    const reset = !stored?.ref
+        || stored.ref.kind !== kind
+        || ledger < Number(stored.ref.ledger);
+    const ref = reset ? { ledger, kind, meter, atMs: now } : stored.ref;
 
     const next = {
-        credits: fresh.credits,
+        usd: fresh.usd,
         meter,
         atMs: now,
         ref,
-        billed: Math.max(0, ref.credits - fresh.credits),
-        counted: Math.max(0, meter - ref.meter),
+        billed: Number(Math.max(0, ledger - ref.ledger).toFixed(6)),
+        counted: Number(Math.max(0, meter - ref.meter).toFixed(6)),
     };
     await setSpeakConfigValue(BALANCE_KEY, next);
     return next;
@@ -457,19 +509,34 @@ async function accountBalance(apiKey, { now = Date.now(), force = false } = {}) 
 
 // ── The call ────────────────────────────────────────────────────────────────
 
-async function searchOnce({ apiKey, query }) {
-    const url = `${API_URL}?queryType=Latest&query=${encodeURIComponent(query)}`;
+/**
+ * Their errors arrive as {error, message}. The message is the readable half,
+ * and it is what the panel shows; raw text is the fallback for anything else.
+ */
+function errorText(body) {
+    try {
+        const data = JSON.parse(body);
+        const text = data?.message ?? data?.msg ?? data?.error;
+        if (text) return String(text).slice(0, 300);
+    } catch { /* not JSON: fall through to the raw body */ }
+    return String(body).slice(0, 300);
+}
+
+async function searchOnce({ apiKey, query, cursor = null }) {
+    const params = new URLSearchParams({ query, product: 'Latest' });
+    if (cursor) params.set('cursor', cursor);
+    const url = `${API_URL}?${params}`;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
 
     try {
         const res = await fetch(url, {
-            headers: { 'X-API-Key': apiKey },
+            headers: { Authorization: `Bearer ${apiKey}` },
             signal: controller.signal,
         });
         const body = await res.text();
 
-        if (!res.ok) return { ok: false, status: res.status, error: body.slice(0, 300) };
+        if (!res.ok) return { ok: false, status: res.status, error: errorText(body) };
 
         let data;
         try {
@@ -489,11 +556,9 @@ async function searchOnce({ apiKey, query }) {
             };
         }
 
-        // Advanced Search puts `tweets` at the root, confirmed against
-        // twitterapi.io's own reference script. Other endpoints on the same
-        // host wrap the payload in {status, data, msg} instead: /twitter/user/
-        // info does exactly that. Reading both shapes costs one line and
-        // covers them ever making the two consistent.
+        // Documented with `tweets` at the root. A {data: {tweets}} envelope is
+        // read as well, because the last vendor used both shapes on one host
+        // and reading both costs a line.
         const payload = Array.isArray(data?.tweets) ? data
             : Array.isArray(data?.data?.tweets) ? data.data
                 : data;
@@ -502,7 +567,10 @@ async function searchOnce({ apiKey, query }) {
             ok: true,
             status: res.status,
             tweets: Array.isArray(payload?.tweets) ? payload.tweets : [],
-            hasNextPage: Boolean(payload?.has_next_page),
+            // No has_next_page here: "stop when next_cursor is null or empty".
+            nextCursor: typeof payload?.next_cursor === 'string' && payload.next_cursor
+                ? payload.next_cursor
+                : null,
         };
     } catch (error) {
         const reason = error.name === 'AbortError' ? `timed out after ${API_TIMEOUT_MS}ms` : error.message;
@@ -515,7 +583,7 @@ async function searchOnce({ apiKey, query }) {
 /**
  * One retry, only for the vendor's own "try again in a few seconds" statuses.
  * A failed request is not charged, so the retry is free. A timeout is not
- * retried: it already spent 20s, and the next poll is ten minutes away anyway.
+ * retried: it already spent 20s, and the next poll is coming anyway.
  */
 async function searchTweets(args, { delayMs = RETRY_DELAY_MS } = {}) {
     const first = await searchOnce(args);
@@ -564,9 +632,53 @@ function resolved(prefix) {
  * Never throws. Returns a summary so the command and the tests can see what
  * happened without reading the log.
  */
+/** The interval the panel chose, held to the offered choices. */
+async function readIntervalMin() {
+    const stored = Number(await getSpeakConfigValue(INTERVAL_KEY, DEFAULT_INTERVAL_MIN));
+    return INTERVAL_CHOICES_MIN.includes(stored) ? stored : DEFAULT_INTERVAL_MIN;
+}
+
+/**
+ * Asks for pages until the window is exhausted, the page cap is reached, or
+ * the cap on money would be crossed. Every page is a billed call, so a second
+ * one is only requested behind a page that came back full.
+ *
+ * @returns {{ok: boolean, tweets?: object[], calls: number, more?: boolean,
+ *   status?: number, error?: string}} `calls` counts only billed (2xx) calls
+ */
+async function searchAll({ apiKey: key, query, maxPages = MAX_PAGES, budgetLeftUsd = Infinity }) {
+    const seen = new Map();
+    let cursor = null;
+    let calls = 0;
+    for (let page = 0; page < maxPages; page += 1) {
+        // The first page was already cleared by the caller's cap check.
+        if (page > 0 && (calls + 1) * COST_PER_CALL_USD > budgetLeftUsd) {
+            return { ok: true, tweets: [...seen.values()], calls, more: true };
+        }
+        const result = await searchTweets({ apiKey: key, query, cursor });
+        if (!result.ok) {
+            // A failure after page one keeps what page one found: it was paid
+            // for, and the cursor logic below still holds for it.
+            if (page === 0) return { ...result, calls: 0 };
+            return { ok: true, tweets: [...seen.values()], calls, more: true };
+        }
+        calls += 1;
+        // Pages can overlap at the seam; the id is the identity.
+        for (const t of result.tweets) {
+            const id = t?.id ?? t?.id_str;
+            seen.set(id === undefined ? Symbol('no-id') : String(id), t);
+        }
+        if (!result.nextCursor || result.tweets.length < FULL_PAGE_MIN) {
+            return { ok: true, tweets: [...seen.values()], calls, more: false };
+        }
+        cursor = result.nextCursor;
+    }
+    return { ok: true, tweets: [...seen.values()], calls, more: true };
+}
+
 async function runOnce(client, { now = Date.now(), sleep } = {}) {
-    const apiKey = process.env.TWITTERAPI_KEY;
-    if (!apiKey) return { skipped: 'no TWITTERAPI_KEY set' };
+    const key = apiKey();
+    if (!key) return { skipped: `no ${KEY_ENV} set` };
 
     const channelId = await getSpeakConfigValue(CHANNEL_KEY, null);
     if (!channelId) return { skipped: 'no channel set' };
@@ -596,17 +708,37 @@ async function runOnce(client, { now = Date.now(), sleep } = {}) {
     }
     resolved('handles');
 
-    const result = await searchTweets({ apiKey, query });
+    // Stamped before the request, so the scheduler's "is one due" clock
+    // counts this poll whether it succeeds, fails or throws.
+    await setSpeakConfigValue(LAST_POLL_KEY, now);
+
+    const intervalMin = await readIntervalMin();
+    const postCap = postCapFor(intervalMin);
+    const result = await searchAll({
+        apiKey: key,
+        query,
+        // Enough pages to fill this poll's post cap, and never more.
+        maxPages: Math.min(MAX_PAGES, Math.ceil(postCap / SEARCH_PAGE_SIZE)),
+        budgetLeftUsd: budget - spend.usd,
+    });
 
     if (!result.ok) {
         // A rejected key is the one failure that never fixes itself, so it
-        // stops the poller instead of burning a request every ten minutes.
+        // stops the poller instead of burning a request every half hour.
         if (result.status === 401 || result.status === 403) {
             await setSpeakConfigValue(ENABLED_KEY, false);
             complainOnce('auth', 'error', '[TWEETS] API key rejected, mirror disabled', {
                 status: result.status, error: result.error,
             });
             return { skipped: 'api key rejected', status: result.status };
+        }
+        // Out of prepaid credit. Not switched off, unlike a bad key: a top-up
+        // fixes it, and the next poll after one should just work.
+        if (result.status === 402) {
+            complainOnce('credit', 'error', '[TWEETS] Out of prepaid credit; top up and it resumes by itself', {
+                error: result.error,
+            });
+            return { skipped: 'out of prepaid credit', status: 402, error: result.error };
         }
         // Everything else is weather: rate limits, blips, timeouts.
         complainOnce(`http:${result.status}`, 'warn', '[TWEETS] Poll failed', {
@@ -620,7 +752,8 @@ async function runOnce(client, { now = Date.now(), sleep } = {}) {
     // being told matters.
     resolved('http:');
     resolved('auth');
-    const newSpend = await recordSpend(result.tweets.length);
+    resolved('credit');
+    const newSpend = await recordSpend(result.tweets.length, { calls: result.calls, now });
 
     const found = result.tweets
         .map(normalizeTweet)
@@ -634,14 +767,13 @@ async function runOnce(client, { now = Date.now(), sleep } = {}) {
 
     // Keep the newest when a burst overflows, but deliver oldest first so the
     // channel reads in the order things happened.
-    const selected = found.slice(-MAX_POSTS_PER_TICK);
+    const selected = found.slice(-postCap);
     const dropped = found.length - selected.length;
 
-    // Believed only on a full page: see SEARCH_PAGE_SIZE. Taking the flag at
-    // face value made this warn on every poll that found a single post, and
-    // it announced "older ones skipped" while reporting that it had skipped
-    // none, which is the sort of line that teaches you to stop reading logs.
-    const trulyMorePages = result.hasNextPage && result.tweets.length >= SEARCH_PAGE_SIZE;
+    // Only true when the last page read was still full: see FULL_PAGE_MIN. A
+    // cursor alone means nothing, and warning on one taught the last version
+    // of this to cry wolf on every poll that found a single post.
+    const trulyMorePages = result.more;
 
     if (dropped > 0 || trulyMorePages) {
         logger.warn('[TWEETS] Some posts in this window will not be delivered', {
@@ -745,9 +877,12 @@ async function runOnce(client, { now = Date.now(), sleep } = {}) {
  * and reports what came back.
  *
  * This exists because "0 posts fetched" is both what a working mirror looks
- * like on a quiet quarter hour and what a broken one looks like forever, and
- * twitterapi.io's own call log does not distinguish them either: it showed no
- * calls at all for a request that had demonstrably been billed.
+ * like on a quiet half hour and what a broken one looks like forever, and the
+ * last vendor's call log did not distinguish them either: it showed no calls
+ * at all for a request that had demonstrably been billed.
+ *
+ * One page only. It is a test, and a second page would double its price to
+ * prove nothing the first one did not.
  *
  * Deliberately does not move the cursor and does not claim anything, so it
  * cannot eat a post the real poller would have made. It does record the
@@ -756,8 +891,8 @@ async function runOnce(client, { now = Date.now(), sleep } = {}) {
  * @returns {Promise<object>} what it found, or why it could not look
  */
 async function testFetch({ hoursBack = 6 } = {}) {
-    const apiKey = process.env.TWITTERAPI_KEY;
-    if (!apiKey) return { ok: false, reason: 'no TWITTERAPI_KEY set' };
+    const key = apiKey();
+    if (!key) return { ok: false, reason: `no ${KEY_ENV} set` };
 
     const accounts = await getSpeakConfigValue(ACCOUNTS_KEY, DEFAULT_ACCOUNTS);
     if (!Array.isArray(accounts) || accounts.length === 0) return { ok: false, reason: 'no accounts set' };
@@ -770,10 +905,13 @@ async function testFetch({ hoursBack = 6 } = {}) {
     const query = buildQuery(accounts, sinceMs / 1000);
     if (!query) return { ok: false, reason: 'no usable handles (letters, numbers and _ only, max 15)' };
 
-    const result = await searchTweets({ apiKey, query });
+    const result = await searchTweets({ apiKey: key, query });
 
     if (!result.ok) {
-        return { ok: false, reason: `request failed (${result.status})`, error: result.error, query };
+        const reason = result.status === 401 || result.status === 403 ? `the key was rejected (${result.status})`
+            : result.status === 402 ? 'out of prepaid credit (402)'
+                : `request failed (${result.status})`;
+        return { ok: false, reason, error: result.error, query };
     }
 
     const newSpend = await recordSpend(result.tweets.length);
@@ -806,14 +944,14 @@ async function testFetch({ hoursBack = 6 } = {}) {
         // Saying "found 20" without saying there were more turns a truncated
         // sample into a wrong answer. Saying "found 7+" when seven is the
         // whole truth is the same disease pointing the other way, which is
-        // what a bare has_next_page produced: the panel put a "+" on every
-        // check it ever ran. Only a full page can have more behind it.
-        more: Boolean(result.hasNextPage) && result.tweets.length >= SEARCH_PAGE_SIZE,
+        // what believing a bare "more" flag produced: the panel put a "+" on
+        // every check it ever ran. Only a full page can have more behind it.
+        more: Boolean(result.nextCursor) && result.tweets.length >= FULL_PAGE_MIN,
         newest: found[0] ?? null,
         // What THIS request cost, kept separate from the running total. The
         // two are trivially confusable and one of them is the number that
         // answers "should I be worried".
-        callUsd: Math.max(1, result.tweets.length) * COST_PER_UNIT_USD,
+        callUsd: COST_PER_CALL_USD,
         budgetUsd: budget,
         spend: newSpend,
     };
@@ -821,60 +959,79 @@ async function testFetch({ hoursBack = 6 } = {}) {
 
 // ── Scheduling ──────────────────────────────────────────────────────────────
 
+/**
+ * Polls if the chosen interval has passed since the last search.
+ *
+ * Driven by a cheap one-minute tick rather than a timer set to the interval,
+ * for two reasons: a new interval from the panel applies at once without a
+ * restart, and a deploy no longer means an extra billed poll a minute after
+ * boot, since the last poll time lives in the database and survives it.
+ */
+async function pollIfDue(client, { now = Date.now(), sleep } = {}) {
+    const intervalMs = (await readIntervalMin()) * 60_000;
+    const last = Number(await getSpeakConfigValue(LAST_POLL_KEY, 0)) || 0;
+    if (now - last < intervalMs - DUE_SLACK_MS) return { skipped: 'not due' };
+    return runOnce(client, { now, sleep });
+}
+
 function startTweetMirror(client) {
     if (timer) return;
 
     const tick = () => {
-        runOnce(client).catch(e => logger.error('[TWEETS] Poll threw', { error: e.message }));
+        pollIfDue(client).catch(e => logger.error('[TWEETS] Poll threw', { error: e.message }));
     };
 
-    timer = setInterval(tick, POLL_INTERVAL_MS);
+    timer = setInterval(tick, SCHEDULER_TICK_MS);
     timer.unref();
-    firstTimer = setTimeout(tick, FIRST_POLL_DELAY_MS);
-    firstTimer.unref();
 
-    logger.info('[TWEETS] Mirror scheduled', { everyMinutes: POLL_INTERVAL_MS / 60000 });
+    logger.info('[TWEETS] Mirror scheduled', { checkEverySeconds: SCHEDULER_TICK_MS / 1000 });
 }
 
 function stopTweetMirror() {
     if (timer) { clearInterval(timer); timer = null; }
-    if (firstTimer) { clearTimeout(firstTimer); firstTimer = null; }
+}
+
+/** What a month of checks costs at a given interval, found or not. */
+function monthlyUsdAt(intervalMin) {
+    const pollsPerMonth = (30 * 24 * 60) / intervalMin;
+    return Number((pollsPerMonth * COST_PER_CALL_USD).toFixed(2));
 }
 
 /** Everything the /tweets_settings panel needs, in one read. */
 async function mirrorStatus({ refreshBalance = false } = {}) {
-    const [channelId, enabled, accounts, since, budget, style] = await Promise.all([
+    const [channelId, enabled, accounts, lastPoll, budget, style, intervalMin] = await Promise.all([
         getSpeakConfigValue(CHANNEL_KEY, null),
         getSpeakConfigValue(ENABLED_KEY, true),
         getSpeakConfigValue(ACCOUNTS_KEY, DEFAULT_ACCOUNTS),
-        getSpeakConfigValue(SINCE_KEY, 0),
+        getSpeakConfigValue(LAST_POLL_KEY, 0),
         getSpeakConfigValue(BUDGET_KEY, DEFAULT_BUDGET_USD),
         getSpeakConfigValue(STYLE_KEY, DEFAULT_STYLE),
+        readIntervalMin(),
     ]);
     const spend = await readSpend();
 
-    // What a full month at the current interval costs if nothing is ever
-    // found, which is the floor the bill cannot go below.
-    const pollsPerMonth = (30 * 24 * 60 * 60 * 1000) / POLL_INTERVAL_MS;
-
     // One call, only when somebody is looking at the panel, and cached for
     // five minutes so the Refresh button cannot turn into a poller.
-    const balance = await accountBalance(process.env.TWITTERAPI_KEY, { force: refreshBalance })
+    const balance = await accountBalance(apiKey(), { force: refreshBalance })
         .catch(() => null);
 
     return {
-        hasKey: Boolean(process.env.TWITTERAPI_KEY),
+        hasKey: Boolean(apiKey()),
+        keyEnv: KEY_ENV,
         channelId: channelId || null,
         enabled: enabled !== false,
         accounts: Array.isArray(accounts) ? accounts : DEFAULT_ACCOUNTS,
-        sinceMs: Number(since) || 0,
+        lastPollMs: Number(lastPoll) || 0,
         budgetUsd: Number(budget) || DEFAULT_BUDGET_USD,
         style: style === 'embed' ? 'embed' : 'link',
         spend,
         balance,
         running: Boolean(timer),
-        intervalMs: POLL_INTERVAL_MS,
-        floorUsdPerMonth: Number((pollsPerMonth * COST_PER_UNIT_USD).toFixed(2)),
+        intervalMin,
+        intervalMs: intervalMin * 60_000,
+        // Since every call is billed, this is not a floor any more so much as
+        // the bill itself; busy days add the odd second page on top.
+        floorUsdPerMonth: monthlyUsdAt(intervalMin),
     };
 }
 
@@ -882,8 +1039,11 @@ module.exports = {
     startTweetMirror,
     stopTweetMirror,
     runOnce,
+    pollIfDue,
     testFetch,
     mirrorStatus,
+    monthlyUsdAt,
+    postCapFor,
     buildQuery,
     normalizeTweet,
     renderEmbed,
@@ -905,14 +1065,17 @@ module.exports = {
     SPEND_KEY,
     BUDGET_KEY,
     STYLE_KEY,
+    INTERVAL_KEY,
+    LAST_POLL_KEY,
+    INTERVAL_CHOICES_MIN,
+    DEFAULT_INTERVAL_MIN,
     DEFAULT_ACCOUNTS,
     DEFAULT_BUDGET_USD,
-    POLL_INTERVAL_MS,
+    KEY_ENV,
     searchTweets,
-    MAX_POSTS_PER_TICK,
     SEARCH_PAGE_SIZE,
+    FULL_PAGE_MIN,
+    MAX_PAGES,
     MAX_LOOKBACK_MS,
-    COST_PER_UNIT_USD,
-    CREDITS_PER_USD,
-    CREDITS_PER_UNIT,
+    COST_PER_CALL_USD,
 };

@@ -39,7 +39,7 @@ describe('the X mirror', () => {
         jest.clearAllMocks();
         mockStore.clear();
         health.reset();
-        process.env.TWITTERAPI_KEY = 'test-key';
+        process.env.TWITTERAPIS_KEY = 'test-key';
         mockStore.set(CHANNEL_KEY, 'chan-1');
         client = {
             channels: {
@@ -54,7 +54,7 @@ describe('the X mirror', () => {
     });
 
     afterEach(() => {
-        delete process.env.TWITTERAPI_KEY;
+        delete process.env.TWITTERAPIS_KEY;
         delete global.fetch;
     });
 
