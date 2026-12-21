@@ -84,6 +84,9 @@ function respond({ tweets = [], cursor = null, status = 200, body = null } = {})
     global.fetch.mockResolvedValueOnce({
         ok: status >= 200 && status < 300,
         status,
+        // As a real fetch answers a header that is not there: null, not
+        // undefined. Without this the mock hid a retry bug for a release.
+        headers: { get: () => null },
         text: async () => body ?? JSON.stringify({ query: 'q', product: 'Latest', tweets, next_cursor: cursor }),
     });
 }
@@ -566,6 +569,53 @@ describe('paging, and what it costs', () => {
 
         expect(result.posted).toBe(SEARCH_PAGE_SIZE);
         expect((await readSpend()).calls).toBe(1);
+    });
+
+    test('a failed second page holds the cursor, so its older posts come next poll', async () => {
+        const now = Date.UTC(2026, 7, 7, 11, 0);
+        const since = Date.UTC(2026, 7, 7, 9, 30);
+        mockStore.set(SINCE_KEY, since);
+        respond({ tweets: fullPage('a'), cursor: 'page-2' });
+        respond({ status: 503, body: '{"error":"no_capacity","message":"busy"}' });
+        respond({ status: 503, body: '{"error":"no_capacity","message":"busy"}' });
+
+        const result = await runOnce(client, { now, sleep: noWait });
+
+        expect(result.posted).toBe(SEARCH_PAGE_SIZE);
+        // Not the newest post on page one: that would skip page two for good.
+        expect(mockStore.get(SINCE_KEY)).toBe(since);
+        const warned = require('../src/utils/logger').warn.mock.calls.map(c => c[0]);
+        expect(warned.some(msg => msg.includes('holding the cursor'))).toBe(true);
+        // And not the "will not be delivered" line: they will be, next poll.
+        expect(warn()).toHaveLength(0);
+    });
+
+    test('once the API recovers, the two posts behind the failed page arrive', async () => {
+        const now = Date.UTC(2026, 7, 7, 11, 0);
+        mockStore.set(SINCE_KEY, Date.UTC(2026, 7, 7, 9, 30));
+        // Two older posts sit behind a full page of newer ones.
+        const older = [0, 1].map(i => apiTweet(`old${i}`, { at: new Date(Date.UTC(2026, 7, 7, 9, 40 + i)).toISOString() }));
+        respond({ tweets: fullPage('a'), cursor: 'page-2' });
+        respond({ status: 503, body: '{"error":"no_capacity","message":"busy"}' });
+        respond({ status: 503, body: '{"error":"no_capacity","message":"busy"}' });
+        const first = await runOnce(client, { now, sleep: noWait });
+        expect(first.posted).toBe(SEARCH_PAGE_SIZE);
+
+        // Recovered: the same newest page again, then the page that failed.
+        respond({ tweets: fullPage('a'), cursor: 'page-2' });
+        respond({ tweets: older, cursor: null });
+        const second = await runOnce(client, { now: now + 30 * 60 * 1000, sleep: noWait });
+
+        // The mock answers whatever is asked, so check what was asked: the
+        // real API filters by since_time, and a window that starts after the
+        // older posts would never return them.
+        const recoveryQuery = decodeURIComponent(new URL(global.fetch.mock.calls[3][0]).searchParams.get('query'));
+        const sinceSec = Number(recoveryQuery.match(/since_time:(\d+)/)[1]);
+        expect(sinceSec * 1000).toBeLessThanOrEqual(Date.UTC(2026, 7, 7, 9, 40));
+
+        // Only the two that were owed; page one's posts are not repeated.
+        expect(second.posted).toBe(2);
+        expect(mockStore.get(SINCE_KEY)).toBe(Date.UTC(2026, 7, 7, 10, SEARCH_PAGE_SIZE - 1));
     });
 
     test('speaks up when posts were dropped, page size regardless', async () => {
@@ -1636,6 +1686,32 @@ describe('searchTweets retry', () => {
         busy(45);
         const r = await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { sleep: async () => {} });
         expect(r.error).toContain('they asked for 45s');
+    });
+
+    it('a null delay in the body does not hide a good Retry-After header', async () => {
+        const waits = [];
+        global.fetch.mockResolvedValueOnce({
+            ok: false,
+            status: 503,
+            headers: { get: name => (name.toLowerCase() === 'retry-after' ? '5' : null) },
+            text: async () => JSON.stringify({ error: 'no_capacity', message: 'busy', retry_after_seconds: null }),
+        });
+        respond({ tweets: [] });
+
+        await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { sleep: async ms => { waits.push(ms); } });
+
+        expect(waits[0]).toBeGreaterThanOrEqual(5000);
+        expect(waits[0]).toBeLessThan(6000);
+    });
+
+    it('a 503 with no delay anywhere waits the usual few seconds, not a quarter of one', async () => {
+        const waits = [];
+        respond({ status: 503, body: '{"error":"no_capacity","message":"busy"}' });
+        respond({ tweets: [] });
+
+        await mirror.searchTweets({ apiKey: 'k', query: 'q' }, { delayMs: 4000, sleep: async ms => { waits.push(ms); } });
+
+        expect(waits[0]).toBeGreaterThanOrEqual(4000);
     });
 
     it('a 429 that names no delay waits the usual few seconds', async () => {

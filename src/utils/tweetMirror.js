@@ -535,10 +535,22 @@ function errorText(body) {
  * or the Retry-After header, whichever is there. Null when neither is.
  */
 function retryAfterMs(res, body) {
-    let seconds = null;
-    try { seconds = Number(JSON.parse(body)?.retry_after_seconds); } catch { /* not JSON */ }
-    if (!Number.isFinite(seconds)) seconds = Number(res.headers?.get?.('retry-after'));
-    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : null;
+    let fromBody;
+    try { fromBody = JSON.parse(body)?.retry_after_seconds; } catch { /* not JSON */ }
+    const seconds = delaySeconds(fromBody) ?? delaySeconds(res.headers?.get?.('retry-after'));
+    return seconds === null ? null : seconds * 1000;
+}
+
+/**
+ * A delay only when one was actually given. Plain Number() is the trap here:
+ * a real fetch answers a missing header with null, and Number(null) is 0, so
+ * "no delay named" used to read as "retry right now". A null in the body is
+ * the same trap, and it also hid a good Retry-After header behind it.
+ */
+function delaySeconds(value) {
+    if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
+    if (typeof value === 'string' && /^\s*\d+(\.\d+)?\s*$/.test(value)) return Number(value);
+    return null;
 }
 
 async function searchOnce({ apiKey, query, cursor = null }) {
@@ -700,9 +712,10 @@ async function searchAll({ apiKey: key, query, maxPages = MAX_PAGES, budgetLeftU
         const result = await searchTweets({ apiKey: key, query, cursor }, { sleep });
         if (!result.ok) {
             // A failure after page one keeps what page one found: it was paid
-            // for, and the cursor logic below still holds for it.
+            // for. `partial` tells the caller the older pages are still owed,
+            // so it must not move the cursor past them.
             if (page === 0) return { ...result, calls: 0 };
-            return { ok: true, tweets: [...seen.values()], calls, more: true };
+            return { ok: true, tweets: [...seen.values()], calls, more: false, partial: true };
         }
         calls += 1;
         // Pages can overlap at the seam; the id is the identity.
@@ -899,10 +912,18 @@ async function runOnce(client, { now = Date.now(), sleep } = {}) {
     } else {
         resolved('send:');
     }
-    await setSpeakConfigValue(
-        SINCE_KEY,
-        oldestFailure ? oldestFailure.atMs - 1 : found[found.length - 1].atMs
-    );
+    let nextSince = oldestFailure ? oldestFailure.atMs - 1 : found[found.length - 1].atMs;
+    // A later page failed: the posts it held are older than everything just
+    // posted, so moving the cursor to the newest would skip them for good.
+    // Holding it costs the next poll one page it has already seen (the claims
+    // stop any repeat post), and the two-hour clamp still bounds the window.
+    if (result.partial) {
+        nextSince = Math.min(nextSince, sinceMs);
+        logger.warn('[TWEETS] A later page failed; holding the cursor so the next poll fetches it', {
+            posted, found: found.length,
+        });
+    }
+    await setSpeakConfigValue(SINCE_KEY, nextSince);
 
     if (posted > 0) {
         logger.info('[TWEETS] Posted', { posted, found: found.length, spentUsd: newSpend.usd });
